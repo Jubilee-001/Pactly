@@ -71,7 +71,10 @@ export async function getOrRefreshAnchorJwt(
     return cached.jwt;
   }
 
-  const endpoints = await discoverAnchorSepEndpoints(config.anchorHomeDomain, deps.tomlFetch);
+  const endpoints = await discoverAnchorSepEndpoints(config.anchorHomeDomain, deps.tomlFetch, {
+    db,
+    now: deps.now,
+  });
   const { token, expiresAt } = await runAnchorSep10(
     {
       webAuthEndpoint: endpoints.webAuthEndpoint,
@@ -134,7 +137,10 @@ export async function beginAnchorSep10(
   if (await getFreshAnchorJwt(db, walletAddress, deps)) {
     return { authenticated: true };
   }
-  const endpoints = await discoverAnchorSepEndpoints(config.anchorHomeDomain, deps.tomlFetch);
+  const endpoints = await discoverAnchorSepEndpoints(config.anchorHomeDomain, deps.tomlFetch, {
+    db,
+    now: deps.now,
+  });
   const { unsignedXdr } = await fetchAnchorSep10Challenge(
     {
       webAuthEndpoint: endpoints.webAuthEndpoint,
@@ -157,7 +163,10 @@ export async function completeAnchorSep10(
   deps: GetOrRefreshAnchorJwtDeps = {},
 ): Promise<void> {
   const now = deps.now ?? (() => Date.now());
-  const endpoints = await discoverAnchorSepEndpoints(config.anchorHomeDomain, deps.tomlFetch);
+  const endpoints = await discoverAnchorSepEndpoints(config.anchorHomeDomain, deps.tomlFetch, {
+    db,
+    now: deps.now,
+  });
   const { token, expiresAt } = await submitAnchorSep10Challenge(
     {
       webAuthEndpoint: endpoints.webAuthEndpoint,

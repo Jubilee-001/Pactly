@@ -4,7 +4,7 @@
  * `../chain/event-worker.ts` -- which is what AD-1/AD-3 mean in practice:
  * nothing else may write `escrow_state`.
  */
-import { and, eq, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
 
 import type { Db, DbOrTx } from "./client.js";
 import {
@@ -21,6 +21,11 @@ import {
  * once here, a booking is excluded from every future reconciliation poll
  * (AC4's "for bookings whose escrow_state is not terminal"). */
 export const TERMINAL_ESCROW_STATES: readonly EscrowState[] = ["released", "refunded"];
+
+/** {@link TERMINAL_ESCROW_STATES} as an inline SQL list -- `('released',
+ * 'refunded')` -- for a predicate that must match a partial index's `WHERE`
+ * clause literally (a bound parameter never does). */
+const TERMINAL_ESCROW_STATES_SQL = sql.raw(`(${TERMINAL_ESCROW_STATES.map((state) => `'${state}'`).join(", ")})`);
 
 export interface NewBooking {
   id: string;
@@ -39,6 +44,8 @@ export interface NewBooking {
   /** Story 3.4 (AD-13): the hold's own expiry, UTC epoch seconds.
    * `undefined` only for a pre-3.4 caller. */
   holdExpiresAt?: number;
+  /** Issues #146-#148: JSON-encoded intake answers (see the schema). */
+  intakeAnswers?: string;
   createdAt: number;
 }
 
@@ -68,6 +75,7 @@ export async function insertBooking(db: Db, values: NewBooking): Promise<void> {
     balanceState: values.balanceState ?? "unpaid",
     slotId: values.slotId,
     holdExpiresAt: values.holdExpiresAt,
+    intakeAnswers: values.intakeAnswers ?? "[]",
     createdAt: values.createdAt,
   });
 }
@@ -96,12 +104,12 @@ export async function insertBookingHoldIfSlotFree(
     INSERT INTO bookings (
       id, provider_profile_id, client_wallet_address, client_email, token_address,
       deposit_amount, balance_amount, cancel_deadline, slot_id, hold_expires_at,
-      balance_state, created_at
+      balance_state, intake_answers, created_at
     )
     SELECT
       ${values.id}, ${values.providerProfileId}, ${values.clientWalletAddress}, ${values.clientEmail ?? null}, ${values.tokenAddress},
       ${values.depositAmount}, ${values.balanceAmount ?? "0"}, ${values.cancelDeadline}, ${values.slotId}, ${values.holdExpiresAt},
-      ${values.balanceState ?? "unpaid"}, ${values.createdAt}
+      ${values.balanceState ?? "unpaid"}, ${values.intakeAnswers ?? "[]"}, ${values.createdAt}
     WHERE NOT EXISTS (
       SELECT 1 FROM bookings existing
       WHERE existing.slot_id = ${values.slotId}
@@ -475,6 +483,30 @@ export async function clearBookingNote(db: Db, id: string): Promise<boolean> {
   return result.changes > 0;
 }
 
+/** Issue #77: sets or clears the shop's late note on a locked booking.
+ * The note is up to 140 characters. An empty note clears the previous note.
+ * Throws if the booking does not exist, is not locked, or the note is too long. */
+export async function setLateNote(db: Db, id: string, note: string | null): Promise<void> {
+  const MAX_LATE_NOTE = 140;
+  if (note !== null && note.length > MAX_LATE_NOTE) {
+    throw new TypeError(`Late note must be ${MAX_LATE_NOTE} characters or fewer, got ${note.length} characters.`);
+  }
+  const booking = await getBookingById(db, id);
+  if (!booking) {
+    throw new TypeError(`No booking exists with id "${id}"`);
+  }
+  if (booking.escrowState !== "locked") {
+    throw new TypeError(`Late note can only be set on a locked booking, got escrowState "${booking.escrowState}".`);
+  }
+  const result = await db
+    .update(bookings)
+    .set({ lateNote: note ?? null })
+    .where(eq(bookings.id, id));
+  if (result.changes === 0) {
+    throw new TypeError(`No booking exists with id "${id}"`);
+  }
+}
+
 /** The backend's own write path for the balance side of AD-3. Touches
  * `balanceState` alone -- never `escrowState`. Throws if `id` matches no
  * row, rather than silently writing nothing. */
@@ -573,6 +605,9 @@ export async function updateEscrowContractId(
    * deploy XDR, stored so `submitSignedTransaction` can match a signed
    * envelope's own computed hash against it before ever relaying it. */
   txHash?: string,
+  /** Issue #7: the SEP-38 quote id to persist on the booking. Null if not
+   * provided (keeps existing behavior for pre-7 bookings). */
+  anchorQuoteId?: string,
 ): Promise<void> {
   const result = await db
     .update(bookings)
@@ -580,6 +615,10 @@ export async function updateEscrowContractId(
       escrowContractId: contractId,
       escrowDeployXdr: unsignedXdr ?? null,
       escrowDeployTxHash: txHash ?? null,
+      // Issue #7: persist the SEP-38 quote id at lock time so the booking
+      // retains its reference even if the quote later ages out or the deposit
+      // fails.
+      anchorQuoteId: anchorQuoteId ?? null,
       // Issue #6: the deploy is no longer in flight -- this booking now has
       // a persisted contractId, so the claim taken for it is released in
       // this same atomic write (every later lock call returns from the
@@ -778,6 +817,62 @@ export async function setBalancePaymentBuiltHash(db: Db, id: string, hash: strin
   await db.update(bookings).set({ balancePaymentBuiltHash: hash }).where(eq(bookings.id, id));
 }
 
+/** Issue #257: persists the quoted strict-receive path payment on the booking. */
+export interface SwapQuoteSnapshot {
+  sourceAsset: string;
+  path: string;
+  quotedSendAmount: string;
+  maxSendAmount: string;
+  missingAmount: string;
+  expiresAt: number;
+  builtHash: string;
+}
+
+export async function setSwapQuote(db: Db, id: string, snapshot: SwapQuoteSnapshot): Promise<void> {
+  await db
+    .update(bookings)
+    .set({
+      swapSourceAsset: snapshot.sourceAsset,
+      swapQuotedPath: snapshot.path,
+      swapQuotedSendAmount: snapshot.quotedSendAmount,
+      swapMaxSendAmount: snapshot.maxSendAmount,
+      swapMissingAmount: snapshot.missingAmount,
+      swapQuoteExpiresAt: snapshot.expiresAt,
+      swapBuiltHash: snapshot.builtHash,
+      swapTxHash: null,
+      swapCompletedAt: null,
+    })
+    .where(eq(bookings.id, id));
+}
+
+/** Issue #258: stores only the SEP-12 customer status and timestamp. */
+export async function setBookingKycStatus(
+  db: Db,
+  id: string,
+  status: string,
+  updatedAt: number,
+): Promise<void> {
+  await db
+    .update(bookings)
+    .set({ kycStatus: status, kycStatusUpdatedAt: updatedAt })
+    .where(eq(bookings.id, id));
+}
+
+export async function setSwapBuiltHash(db: Db, id: string, hash: string): Promise<void> {
+  await db.update(bookings).set({ swapBuiltHash: hash }).where(eq(bookings.id, id));
+}
+
+export async function clearSwapBuiltHash(db: Db, id: string): Promise<void> {
+  await db.update(bookings).set({ swapBuiltHash: null }).where(eq(bookings.id, id));
+}
+
+export async function markSwapCompleted(db: Db, id: string, txHash: string, completedAt: number): Promise<void> {
+  await db
+    .update(bookings)
+    .set({ swapBuiltHash: null, swapTxHash: txHash, swapCompletedAt: completedAt })
+    .where(eq(bookings.id, id));
+}
+
 /**
  * Story 3.7's own write path for "paid through Pactly": moves
  * `balanceState` to `"paid_platform"`, stores the on-chain `txHash`, and
@@ -926,10 +1021,58 @@ export async function getReconcilableBookings(db: Db): Promise<ReconcilableBooki
         // three-valued logic means a plain `NOT IN` silently excludes NULL
         // rows, which would make the very first "funded" transition
         // unreachable for every booking.
-        or(isNull(bookings.escrowState), notInArray(bookings.escrowState, [...TERMINAL_ESCROW_STATES])),
+        //
+        // Issue #261: written with literal states rather than
+        // `notInArray`'s bound parameters, so SQLite can prove it implies
+        // the `idx_bookings_open_escrow` partial index's own `WHERE` clause
+        // and read only open escrows instead of scanning every booking
+        // ever made (this runs every 15 seconds). Same rows either way;
+        // `TERMINAL_ESCROW_STATES_SQL` is built from the constant above.
+        sql`(${bookings.escrowState} IS NULL OR ${bookings.escrowState} NOT IN ${TERMINAL_ESCROW_STATES_SQL})`,
       ),
     );
   return rows.map((row) => ({ booking: row.booking, providerAddress: row.providerAddress }));
+}
+
+/** Returns a single booking with a persisted contract for an explicit
+ * reconcile request. Unlike the periodic batch query, this includes terminal
+ * states; `processEscrowRow` still refuses to regress them. */
+export async function getBookingForReconciliation(db: Db, bookingId: string): Promise<ReconcilableBooking | undefined> {
+  const rows = await db
+    .select({ booking: bookings, providerAddress: providerProfiles.walletAddress })
+    .from(bookings)
+    .innerJoin(providerProfiles, eq(bookings.providerProfileId, providerProfiles.id))
+    .where(and(eq(bookings.id, bookingId), isNotNull(bookings.escrowContractId)))
+    .limit(1);
+  const row = rows[0];
+  return row ? { booking: row.booking, providerAddress: row.providerAddress } : undefined;
+}
+
+/** Claims a caller-triggered reconcile. The conditional update is atomic,
+ * so concurrent requests and multiple app instances cannot exceed one
+ * attempt per booking in the 15-second window. */
+export function claimEscrowReconcileSync(db: DbOrTx, bookingId: string, now: number): boolean {
+  const result = db.run(sql`
+    UPDATE bookings
+    SET escrow_reconcile_attempted_at = ${now}
+    WHERE id = ${bookingId}
+      AND escrow_contract_id IS NOT NULL
+      AND (
+        escrow_reconcile_attempted_at IS NULL
+        OR escrow_reconcile_attempted_at <= ${now - 15}
+      )
+  `);
+  return result.changes > 0;
+}
+
+/** Marks the time a booking's chain read and reconciliation completed. */
+export function recordEscrowReconciledAtSync(db: DbOrTx, bookingId: string, contractId: string, now: number): void {
+  db.run(sql`
+    UPDATE bookings
+    SET escrow_reconciled_at = ${now}
+    WHERE id = ${bookingId}
+      AND escrow_contract_id = ${contractId}
+  `);
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,9 +1152,15 @@ export interface AnchorDepositSnapshot {
   updatedAt: number;
 }
 
-/** Story 2.4: persists the SEP-6 deposit snapshot on the booking. */
-export async function setAnchorDeposit(db: Db, bookingId: string, snapshot: AnchorDepositSnapshot): Promise<void> {
-  await db
+/** Story 2.4: persists the SEP-6 deposit snapshot on the booking.
+ *
+ * The stored `anchorDepositId` is the only link between the booking and the
+ * anchor's own records, so a deposit that already completed is never
+ * replaced by a different id (a later retry attempt cannot orphan the
+ * transfer that actually funded the booking). Refreshing the same id is
+ * always allowed. Returns `false` when the write was refused. */
+export async function setAnchorDeposit(db: Db, bookingId: string, snapshot: AnchorDepositSnapshot): Promise<boolean> {
+  const result = await db
     .update(bookings)
     .set({
       anchorDepositId: snapshot.id,
@@ -1022,7 +1171,18 @@ export async function setAnchorDeposit(db: Db, bookingId: string, snapshot: Anch
       anchorDepositAmountIn: snapshot.amountIn ?? null,
       anchorDepositUpdatedAt: snapshot.updatedAt,
     })
-    .where(eq(bookings.id, bookingId));
+    .where(
+      and(
+        eq(bookings.id, bookingId),
+        or(
+          isNull(bookings.anchorDepositId),
+          eq(bookings.anchorDepositId, snapshot.id),
+          isNull(bookings.anchorDepositStatus),
+          ne(bookings.anchorDepositStatus, "completed"),
+        ),
+      ),
+    );
+  return result.changes > 0;
 }
 
 /** Story 2.4: extend the hold while a local-currency transfer is still
@@ -1037,6 +1197,20 @@ export async function extendHoldExpiresAt(db: Db, bookingId: string, holdExpires
 
 export async function setAnchorTrustlineTxHash(db: Db, bookingId: string, txHash: string): Promise<void> {
   await db.update(bookings).set({ anchorTrustlineTxHash: txHash }).where(eq(bookings.id, bookingId));
+}
+
+/**
+ * Marks a booking as arrived -- the provider's record that the client showed
+ * up. Succeeds (returns `true`) only once: the first call for a booking with
+ * no `arrivedAt` yet set. A second call returns `false` (keeps the first
+ * timestamp), and a call for a nonexistent booking also returns `false`.
+ */
+export async function markBookingArrived(db: Db, bookingId: string, arrivedAt: number): Promise<boolean> {
+  const result = await db
+    .update(bookings)
+    .set({ arrivedAt })
+    .where(and(eq(bookings.id, bookingId), isNull(bookings.arrivedAt)));
+  return result.changes > 0;
 }
 
 /**
@@ -1071,4 +1245,128 @@ export async function markClientReminderShown(db: Db, bookingId: string, shownAt
  * never cleared, so a booking only shows its provider reminder once. */
 export async function markProviderReminderShown(db: Db, bookingId: string, shownAt: number): Promise<void> {
   await db.update(bookings).set({ providerReminderShownAt: shownAt }).where(eq(bookings.id, bookingId));
+}
+/** Issue #152: sets (or clears) the client's own silence of the reminder on
+ * one booking. The shop's own reminder is a separate flag and is never
+ * touched here. */
+export async function setClientReminderSilenced(db: Db, bookingId: string, silenced: boolean): Promise<void> {
+  await db.update(bookings).set({ clientReminderSilenced: silenced }).where(eq(bookings.id, bookingId));
+}
+
+// ---------------------------------------------------------------------------
+// Issue #2: the two trust counters. Both are synchronous and meant to be
+// called inside the same `db.transaction()` as the state write that causes
+// them -- the booking-level marker makes the increment once-only even if the
+// same transition is observed twice (a replay, a second reconciler, or the
+// legacy event worker and the Trustless Work reconciler both seeing it).
+// ---------------------------------------------------------------------------
+
+/** Increments `provider_profiles.verified_session_count` for `bookingId` at
+ * most once, and returns whether it did. The `WHERE ... IS NULL` on the
+ * marker is what enforces "the same booking cannot increase the count
+ * twice" independently of any dedupe ledger. */
+export function recordVerifiedSessionCountedSync(
+  db: DbOrTx,
+  bookingId: string,
+  providerProfileId: string,
+  now: number,
+): boolean {
+  const marked = db
+    .update(bookings)
+    .set({ verifiedSessionCountedAt: now })
+    .where(and(eq(bookings.id, bookingId), isNull(bookings.verifiedSessionCountedAt)))
+    .run();
+  if (marked.changes === 0) {
+    return false;
+  }
+  db.update(providerProfiles)
+    .set({ verifiedSessionCount: sql`${providerProfiles.verifiedSessionCount} + 1` })
+    .where(eq(providerProfiles.id, providerProfileId))
+    .run();
+  return true;
+}
+
+/** The provider-cancellation sibling of
+ * {@link recordVerifiedSessionCountedSync}: increments
+ * `provider_profiles.provider_cancellation_count` at most once per booking.
+ * Only a dispute whose reason is `provider-cancel` ever calls this; a client
+ * cancelling, a no-show, a plain disagreement, a refund or a release never
+ * does. */
+export function recordProviderCancellationCountedSync(
+  db: DbOrTx,
+  bookingId: string,
+  providerProfileId: string,
+  now: number,
+): boolean {
+  const marked = db
+    .update(bookings)
+    .set({ providerCancellationCountedAt: now })
+    .where(and(eq(bookings.id, bookingId), isNull(bookings.providerCancellationCountedAt)))
+    .run();
+  if (marked.changes === 0) {
+    return false;
+  }
+  db.update(providerProfiles)
+    .set({ providerCancellationCount: sql`${providerProfiles.providerCancellationCount} + 1` })
+    .where(eq(providerProfiles.id, providerProfileId))
+    .run();
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Issues #146-#148: intake answers.
+// ---------------------------------------------------------------------------
+
+/** Issue #147: replaces a booking's intake answers, but only while it is
+ * still a hold -- the `WHERE` itself refuses once the deposit is locked
+ * (`escrow_state` set) or a deploy has been relayed (the lock is in
+ * flight), so an edit can never land after the lock even if it raced one.
+ * Returns whether the row was updated. */
+export async function updateIntakeAnswersWhileHold(db: Db, bookingId: string, intakeAnswers: string): Promise<boolean> {
+  const result = await db
+    .update(bookings)
+    .set({ intakeAnswers })
+    .where(and(eq(bookings.id, bookingId), isNull(bookings.escrowState), isNull(bookings.deploySubmittedAt)));
+  return result.changes > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #149: the in-person balance figure and its one correction.
+// ---------------------------------------------------------------------------
+
+/** Records the first in-person balance figure on a cancelled booking. Never
+ * overwrites an existing figure (returns `false` instead) -- a change to a
+ * recorded figure goes through {@link correctInPersonBalanceOnce}, which
+ * keeps the old one. */
+export async function recordInPersonBalance(db: Db, bookingId: string, amount: string): Promise<boolean> {
+  const result = await db
+    .update(bookings)
+    .set({ inPersonBalanceAmount: amount })
+    .where(and(eq(bookings.id, bookingId), isNull(bookings.inPersonBalanceAmount)));
+  return result.changes > 0;
+}
+
+/** Issue #149: the shop's one correction. In a single conditioned write it
+ * moves the current figure into `in_person_balance_previous_amount`, stores
+ * the new one and stamps the correction -- only for a cancelled
+ * (`refunded`) booking that already has a figure and has never been
+ * corrected. Returns whether it applied, so two concurrent corrections can
+ * never both land. */
+export async function correctInPersonBalanceOnce(db: Db, bookingId: string, amount: string, now: number): Promise<boolean> {
+  const result = await db
+    .update(bookings)
+    .set({
+      inPersonBalancePreviousAmount: sql`${bookings.inPersonBalanceAmount}`,
+      inPersonBalanceAmount: amount,
+      inPersonBalanceCorrectedAt: now,
+    })
+    .where(
+      and(
+        eq(bookings.id, bookingId),
+        eq(bookings.escrowState, "refunded"),
+        isNotNull(bookings.inPersonBalanceAmount),
+        isNull(bookings.inPersonBalanceCorrectedAt),
+      ),
+    );
+  return result.changes > 0;
 }

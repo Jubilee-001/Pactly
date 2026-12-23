@@ -16,6 +16,8 @@ export interface Category {
 
 export interface CloseProviderDateResponse {
   date: string;
+  endDate: string;
+  dayCount: number;
   /** UTC epoch seconds of the local day's start/end. */
   rangeStart: number;
   rangeEnd: number;
@@ -58,6 +60,8 @@ export interface ProviderProfile {
   cancellationWindowHours: number;
   maxBookingDaysAhead: number | null;
   bufferMinutes: number;
+  /** Issue #151: reminder timing for provider */
+  reminderTiming?: "day-before" | "same-morning";
   verifiedSessionCount: number;
   /** Issue #2: shown beside the verified-session line; zero is shown. */
   providerCancellationCount: number;
@@ -67,10 +71,46 @@ export interface ProviderProfile {
   bookingsPaused: boolean;
   /** Issues #64/#65: the shop's IANA timezone for slot labels and breaks. */
   timezone: string;
+  /** Issue #140: true when shop has been suspended by an administrator. */
+  isSuspended?: boolean;
+  /** Issue #140: admin's reason for the suspension, if suspended. */
+  suspensionReason?: string | null;
+  /** Issue #128: a short notice and the epoch second it stops showing. */
+  noticeText?: string;
+  noticeEndDate?: number | null;
   /** UTC epoch seconds, ascending. */
   slots: number[];
   /** Issue #65: present on the owner's own profile only. */
   breaks?: ProviderBreak[];
+  /** Issue #3: verified reviews, newest first. */
+  reviews: ProviderReview[];
+}
+
+/** One client review, tied to the released booking it came from. */
+export interface ProviderReview {
+  id: string;
+  bookingId: string;
+  rating: number;
+  comment: string;
+  /** UTC epoch seconds. */
+  createdAt: number;
+}
+
+/** `GET/PUT/DELETE /me/provider/closed-dates` -- the shop's one-off
+ * closures, as `YYYY-MM-DD` UTC dates. */
+export interface ClosedDatesResponse {
+  closedDates: string[];
+}
+
+/** `PUT /me/provider/profile`'s editable copy -- the commercial terms and
+ * the approval flag are deliberately absent, so an edit cannot change what
+ * a client pays. */
+export interface ProviderProfileEditInput {
+  title: string;
+  bio: string;
+  languages: string[];
+  sessionLengthMinutes: number;
+  location: string;
 }
 
 export interface CategoriesResponse {
@@ -149,6 +189,8 @@ export interface DiscoverFiltersParams {
   maxPrice?: string;
   maxDepositBps?: number;
   when?: DiscoverAvailability;
+  /** Issue #138: sort order, e.g. "soonest" / "next-slot" vs "default" */
+  sort?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -163,8 +205,22 @@ export interface BookingProviderSummary {
   title: string;
 }
 
+/** Issues #146-#148: one intake question as asked on one booking, with the
+ * client's answer. An unanswered question is kept with `answer: ""` --
+ * never dropped -- so the question itself is always shown. Visible only to
+ * the booking's client, its shop and an admin resolving a dispute; never
+ * on the public proof page or in discovery. */
+export interface IntakeAnswer {
+  questionId: string;
+  label: string;
+  required: boolean;
+  answer: string;
+}
+
 export interface HoldSlotResponse {
   bookingId: string;
+  /** The questions this booking asks, with the client's answers so far. */
+  intakeAnswers: IntakeAnswer[];
   /** UTC epoch seconds. */
   holdExpiresAt: number;
   deposit: Money;
@@ -232,20 +288,42 @@ export interface BookingView {
   balance: Money;
   price: Money;
   slotStartsAt: number | null;
+  disputeDeadline: number | null;
   cancelDeadline: number;
   /** UTC epoch seconds -- server clock at response time. Resynced on every
    * refetch so the free-cancellation countdown stays aligned with the
    * clock that will accept or refuse a cancel. */
   serverTime: number;
+  /** UTC epoch seconds when the chain state was last reconciled successfully,
+   * or `null` if it has never been checked successfully. */
+  lastReconciledAt: number | null;
   provider: BookingProviderSummary;
   /** Story 3.7: the on-chain transaction hash once the balance was paid
    * through Pactly (`null` for unpaid or paid-in-cash) -- drives the
    * balance row's own Stellar Expert link. */
   balancePaymentTxHash: string | null;
+  /** Issue #257: the stored strict-receive deposit swap quote, if one was built. */
+  swapQuote: BookingSwapQuote | null;
+  /** Issue #146: this booking's intake questions and the client's answers. */
+  intakeAnswers: IntakeAnswer[];
+  /** The anchor's transaction id for the local-currency deposit, `null`
+   * when none was started. Client and shop only. */
+  anchorTransactionId: string | null;
   /** Story 3.8: the client's private note on this booking (visible to the
    * shop and the client on the booking detail page, never on the public
    * profile or discovery). */
   note: string | null;
+  /** Issue #153: true when no further reminders will be sent (cancelled/refunded) */
+  noFurtherReminder?: boolean;
+  /** Issue #152: true when client silenced reminders on this booking */
+  clientReminderSilenced?: boolean;
+  /** Issue #77: the shop's late note on this booking (up to 140 chars).
+   * Visible to the booking's client and provider, never on the public
+   * profile or discovery. */
+  lateNote: string | null;
+  /** Issue #158: the address stored for this booking's shop -- the escrow's
+   * receiver, shown (and copyable) for both sides. */
+  receivingAddress: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -267,6 +345,7 @@ export interface BookingListItemBase {
   id: string;
   /** UTC epoch seconds -- `null` only for a pre-3.4 booking with no slot. */
   slotStartsAt: number | null;
+  disputeDeadline: number | null;
   deposit: Money;
   balance: Money;
   price: Money;
@@ -277,6 +356,9 @@ export interface BookingListItemBase {
   /** Story 3.7: the on-chain transaction hash once the balance was paid
    * through Pactly (`null` for unpaid or paid-in-cash). */
   balancePaymentTxHash: string | null;
+  /** The anchor's transaction id for the local-currency deposit, `null`
+   * when none was started. Client and shop only. */
+  anchorTransactionId: string | null;
   /** UTC epoch seconds. */
   cancelDeadline: number;
   /** UTC epoch seconds -- server clock at response time. */
@@ -293,6 +375,13 @@ export interface BookingListItemBase {
   /** UTC epoch seconds -- when the provider marked the client as arrived,
    * `null` until marked. */
   arrivedAt: number | null;
+  /** Issue #153: true when no further reminders will be sent (cancelled/refunded) */
+  noFurtherReminder?: boolean;
+  /** Issue #152: true when client silenced reminders on this booking */
+  clientReminderSilenced?: boolean;
+  /** Issue #158: the address stored for this booking's shop (the escrow's
+   * receiver), `null` only when the shop's profile is gone. */
+  receivingAddress: string | null;
 }
 
 export interface ClientBookingListItem extends BookingListItemBase {
@@ -305,14 +394,35 @@ export interface ProviderBookingListItem extends BookingListItemBase {
   clientWalletAddress: string;
   /** Optional client contact email for the shop's post-release mailto draft. */
   clientEmail: string | null;
+  /** Issue #146: the client's answers to the shop's intake questions. */
+  intakeAnswers: IntakeAnswer[];
+  /** Issue #149: the balance recorded as settled in person on a cancelled
+   * booking, or `null` when none was recorded. */
+  inPersonBalance: InPersonBalance | null;
+}
+
+/** Issue #149: a recorded in-person balance and, once the shop corrected
+ * it, the figure it replaced. The shop may correct it only once. */
+export interface InPersonBalance {
+  amount: Money;
+  replaced: Money | null;
+  /** UTC epoch seconds of the correction, `null` until one is made. */
+  correctedAt: number | null;
 }
 
 export interface MyBookingsResponse {
   bookings: ClientBookingListItem[];
 }
 
+/** The provider dashboard's own wallet readiness: `null` when the read
+ * could not be answered, in which case no warning is shown. */
+export interface ProviderTrustlineStatus {
+  hasTrustline: boolean | null;
+}
+
 export interface ProviderBookingsResponse {
   bookings: ProviderBookingListItem[];
+  trustline: ProviderTrustlineStatus;
 }
 
 // ---------------------------------------------------------------------------
@@ -399,10 +509,21 @@ export interface AdminDisputeListItem {
   clientWalletAddress: string;
   /** UTC epoch seconds -- `null` only for a pre-3.4 booking with no slot. */
   slotStartsAt: number | null;
+  /** UTC epoch seconds -- `null` only when no opening record exists. */
+  openedAt: number | null;
+  /** Free-text note the opener attached (may be empty, max 500 chars,
+   * leading/trailing spaces trimmed before count). */
+  note?: string;
+  /** SHA-256 hex evidence hash the opener attached (64 lowercase hex chars,
+   * displayed as plain text, not a clickable link). */
+  evidenceHash?: string;
   /** Story 3.6 (review round): `"resolve"` while an admin's resolve is
    * already awaiting chain confirmation for this booking -- the admin UI
    * hides/disables the row rather than let a second resolve be built. */
   pendingAction: PendingActionKind;
+  /** Issue #146: what the client told the shop, for the admin resolving
+   * this dispute. */
+  intakeAnswers: IntakeAnswer[];
 }
 
 export interface AdminDisputesResponse {
@@ -427,6 +548,57 @@ export interface BalancePaymentBuildResponse {
  * on-chain transaction hash. */
 export interface BalancePaymentSubmitResponse {
   txHash: string;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #257: strict-receive path-payment swaps to cover a deposit shortfall.
+// ---------------------------------------------------------------------------
+
+export interface SwapAssetRef {
+  type?: string;
+  code?: string;
+  issuer?: string;
+}
+
+export interface SwapOption {
+  sourceAsset: SwapAssetRef;
+  asset?: SwapAssetRef;
+  neededAmount: string;
+  sourceAmount?: string;
+  availableAmount: string;
+  path: SwapAssetRef[];
+  destinationAsset: { code: string; issuer: string };
+  destinationAmount: string;
+}
+
+export interface BookingSwapOptions {
+  missingAmount: string;
+  destinationAsset: { code: string; issuer: string };
+  options: SwapOption[];
+}
+
+export interface BuildSwapPaymentResponse {
+  unsignedXdr: string;
+  txHash: string;
+  missingAmount: string;
+  destinationAsset: { code: string; issuer: string };
+  sourceAsset: SwapAssetRef;
+  path: SwapAssetRef[];
+  quotedSendAmount: string;
+  maxSendAmount: string;
+  expiresAt: number;
+  slippageBps: number;
+}
+
+export interface BookingSwapQuote {
+  sourceAsset: string;
+  path: SwapAssetRef[];
+  quotedSendAmount: string;
+  maxSendAmount: string;
+  missingAmount: string;
+  expiresAt: number;
+  txHash: string | null;
+  completedAt: number | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -479,7 +651,43 @@ export interface BankDetails {
   extraMessage?: string;
 }
 
-export type LocalDepositStatus = "waiting" | "paying" | "received" | "failed" | "needs_trustline";
+export type LocalDepositStatus =
+  | "waiting"
+  | "paying"
+  | "received"
+  | "failed"
+  | "needs_trustline"
+  | "needs_information"
+  | "processing"
+  | "rejected";
+
+export type Sep12KycStatus = "accepted" | "processing" | "needs_information" | "rejected";
+
+export interface Sep12FieldMetadata {
+  key: string;
+  name: string;
+  type: string;
+  description?: string;
+  choices?: string[];
+  optional?: boolean;
+}
+
+export interface Sep12ProvidedField {
+  key: string;
+  name: string;
+  type?: string;
+  status?: string;
+  message?: string;
+  description?: string;
+}
+
+export interface Sep12KycInfo {
+  status: Sep12KycStatus;
+  fields: Sep12FieldMetadata[];
+  providedFields: Sep12ProvidedField[];
+  message?: string;
+  updatedAt?: number;
+}
 
 export interface LocalDepositView {
   status: LocalDepositStatus;
@@ -491,6 +699,8 @@ export interface LocalDepositView {
   sandbox: boolean;
   stale?: boolean;
   reason?: string;
+  /** Issue #258: outstanding identity fields / status when KYC is not yet accepted. */
+  kyc?: Sep12KycInfo;
 }
 
 export type OpenLocalDepositResponse = { needsTrustline: true; unsignedXdr: string } | (LocalDepositView & { needsTrustline?: false });
@@ -520,7 +730,15 @@ export interface CashOutBalance {
   limits?: CashOutLimits;
 }
 
-export type CashOutStatus = "awaiting_signature" | "waiting" | "sent" | "paid_out" | "failed";
+export type CashOutStatus =
+  | "awaiting_signature"
+  | "waiting"
+  | "sent"
+  | "paid_out"
+  | "failed"
+  | "needs_information"
+  | "processing"
+  | "rejected";
 
 export interface CashOutView {
   id: string;
@@ -534,6 +752,9 @@ export interface CashOutView {
   createdAt: number;
   sentAt?: number;
   reason?: string;
+  /** Issue #258: outstanding identity fields / status when KYC is not yet accepted. */
+  kyc?: Sep12KycInfo;
+  unsignedXdr?: string;
   stale?: boolean;
 }
 
@@ -544,6 +765,25 @@ export interface CashOutsResponse {
 export interface StartCashOutResponse {
   cashOutId: string;
   unsignedXdr: string;
+}
+
+export interface StartCashOutPendingResponse {
+  cashOutId: string;
+  unsignedXdr?: undefined;
+  status: CashOutStatus;
+  statusLabel: string;
+  kyc: Sep12KycInfo;
+  fields: Sep12FieldMetadata[];
+  needsInformation: boolean;
+  cashOut?: CashOutView;
+}
+
+export type StartCashOutResult = StartCashOutResponse | StartCashOutPendingResponse;
+
+export interface CashOutKycResponse extends Sep12KycInfo {
+  cashOutId?: string;
+  unsignedXdr?: string;
+  cashOut?: CashOutView;
 }
 
 // ---------------------------------------------------------------------------
@@ -575,6 +815,8 @@ export interface ProviderApplication {
 
 export interface AdminProviderApplication extends ProviderApplication {
   walletAddress: string;
+  /** Admin-only note; never present on the applicant's `ProviderApplication`. */
+  adminNote: string | null;
 }
 
 export interface ProviderApplicationInput {
@@ -613,6 +855,70 @@ export interface AdminApplicationsResponse {
 export type ProviderApplicationOutcome = "approve" | "reject";
 
 // ---------------------------------------------------------------------------
+// Saved shops: a client's personal list of shops they want to book again.
+// ---------------------------------------------------------------------------
+
+export interface SaveShopResponse {
+  savedShopId: string;
+}
+
+export interface UnsaveShopResponse {
+  unsaved: boolean;
+}
+
+export interface IsShopSavedResponse {
+  isSaved: boolean;
+}
+
+export interface SavedShop {
+  id: string;
+  provider: {
+    id: string;
+    displayName: string;
+    title: string;
+    location: string;
+    categoryId: string;
+    sessionFormat: string;
+    sessionLengthMinutes: number;
+    priceAmount: string;
+    depositRateBps: number;
+    cancellationWindowHours: number;
+    isApproved: boolean;
+    verifiedSessionCount: number;
+  };
+  savedAt: number;
+}
+
+export interface SavedShopsResponse {
+  shops: SavedShop[];
+}
+
+// ---------------------------------------------------------------------------
+// Shop reports: clients can report a shop to admins.
+// ---------------------------------------------------------------------------
+
+export interface ShopReportSubmitResponse {
+  reportId: string;
+}
+
+export interface ShopReport {
+  id: string;
+  reason: string;
+  createdAt: number;
+  reportedByWallet: string;
+  provider: {
+    id: string;
+    displayName: string;
+    walletAddress: string;
+    isApproved: boolean;
+  };
+}
+
+export interface ShopReportsListResponse {
+  reports: ShopReport[];
+}
+
+// ---------------------------------------------------------------------------
 // Public booking proof (shareable, no sign-in)
 // ---------------------------------------------------------------------------
 
@@ -629,4 +935,93 @@ export interface ProofResponse {
   slotStartsAt: number | null;
   deposit: Money;
   contractId: string;
+  /** Issue #157: the transaction that moved the deposit, once the escrow
+   * has been released. `null` before release, and when a release happened
+   * without a stored hash (never the anchor cash-out id). */
+  releaseTxHash: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// Saved shops and shop reports (#73)
+// ---------------------------------------------------------------------------
+
+export interface SaveShopResponse {
+  savedShopId: string;
+}
+
+export interface UnsaveShopResponse {
+  unsaved: boolean;
+}
+
+export interface IsShopSavedResponse {
+  isSaved: boolean;
+}
+
+export interface SavedShopProvider {
+  id: string;
+  displayName: string;
+  title: string;
+  location: string;
+  categoryId: string;
+  sessionFormat: string;
+  sessionLengthMinutes: number;
+  priceAmount: string;
+  depositRateBps: number;
+  cancellationWindowHours: number;
+  isApproved: boolean;
+  verifiedSessionCount: number;
+}
+
+export interface SavedShopItem {
+  id: string;
+  provider: SavedShopProvider;
+  savedAt: number;
+}
+
+export interface SavedShopsResponse {
+  shops: SavedShopItem[];
+}
+
+export interface ShopReportSubmitResponse {
+  reportId: string;
+}
+
+export interface ShopReportListItem {
+  id: string;
+  reason: string;
+  createdAt: number;
+  reportedByWallet: string;
+  provider: {
+    id: string;
+    displayName: string;
+    walletAddress: string;
+    isApproved: boolean;
+  };
+}
+
+export interface ShopReportsListResponse {
+  reports: ShopReportListItem[];
+}
+
+// ---------------------------------------------------------------------------
+// Issues #163/#164: the shop's week and the bookings behind its count
+// ---------------------------------------------------------------------------
+
+export interface DepositWeekTotals {
+  weekStart: number;
+  weekEnd: number;
+  returned: Money;
+  released: Money;
+}
+
+export interface VerifiedSessionBooking {
+  id: string;
+  slotStartsAt: number | null;
+  deposit: Money;
+}
+
+export interface VerifiedSessionsResponse {
+  count: number;
+  bookings: VerifiedSessionBooking[];
+}
+

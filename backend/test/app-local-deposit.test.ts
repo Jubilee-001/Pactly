@@ -14,6 +14,7 @@ import { resetSep38CacheForTests } from "../src/anchor/sep38.js";
 import { resetUsdcAssetCacheForTests } from "../src/anchor/usdc.js";
 import type { AnchorFetchLike } from "../src/anchor/http.js";
 import { upsertAnchorJwt } from "../src/db/anchorJwts.js";
+import { getBookingById } from "../src/db/bookings.js";
 import { replaceFutureSlots } from "../src/db/availabilitySlots.js";
 import { holdSlot } from "../src/services/booking.js";
 import { closeDatabase, openTestDatabase, seedProviderProfile } from "./helpers.js";
@@ -86,6 +87,11 @@ interface RouterState {
   depositBody?: unknown;
   txStatus: string;
   txFail?: boolean;
+  sep12GetBody?: unknown;
+  sep12AfterPut?: unknown;
+  sep12PutCalls?: number;
+  sep12GetCalls?: number;
+  sep12PutBodies?: unknown[];
 }
 
 function makeRouter(anchorServer: Keypair, state: RouterState): AnchorFetchLike {
@@ -115,7 +121,15 @@ function makeRouter(anchorServer: Keypair, state: RouterState): AnchorFetchLike 
       return json(200, { deposit: { USDC: usdc } });
     }
     if (parsed.pathname === "/sep12/customer") {
-      return json(200, { status: "ACCEPTED" });
+      if (init?.method === "PUT") {
+        state.sep12PutCalls = (state.sep12PutCalls ?? 0) + 1;
+        state.sep12PutBodies = [...(state.sep12PutBodies ?? []), init.body];
+        const after = state.sep12AfterPut ?? { status: "ACCEPTED" };
+        state.sep12GetBody = after;
+        return json(200, after);
+      }
+      state.sep12GetCalls = (state.sep12GetCalls ?? 0) + 1;
+      return json(200, state.sep12GetBody ?? { status: "ACCEPTED" });
     }
     if (parsed.pathname === "/sep6/deposit") {
       state.depositCalls += 1;
@@ -517,6 +531,313 @@ test("POST /bookings/:id/deposit/local returns 401 ANCHOR_AUTH_REQUIRED without 
     assert.equal(response.status, 401);
     const body = (await response.json()) as { code: string };
     assert.equal(body.code, "ANCHOR_AUTH_REQUIRED");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+
+test("identity needs-information pauses the deposit, validates and uploads multipart fields, then resumes automatically", async () => {
+  resetCaches();
+  const result = openTestDatabase();
+  try {
+    const client = Keypair.random().publicKey();
+    const hold = await seedHeldBooking(result, client);
+    await upsertAnchorJwt(result.db, { walletAddress: client, jwt: fakeJwt(client), expiresAt: Date.now() + 60_000, updatedAt: Date.now() });
+    const anchorServer = Keypair.random();
+    const state: RouterState = {
+      depositCalls: 0,
+      simulateCalls: 0,
+      txStatus: "pending_user_transfer_start",
+      sep12GetBody: {
+        status: "NEEDS_INFO",
+        fields: {
+          email: { type: "string", description: "Email address" },
+          birth_date: { type: "date", description: "Date of birth" },
+          country: { type: "string", description: "Country", choices: ["TR", "US"] },
+          id_document: { type: "binary", description: "ID document" },
+        },
+      },
+      sep12AfterPut: { status: "ACCEPTED" },
+    };
+    const fetchImpl = makeRouter(anchorServer, state);
+    const app = createApp(result.db, {
+      localDepositDeps: { fetchImpl, hasTrustline: async () => true },
+    });
+    const headers = await authHeader(client);
+    const opened = await app.request(`/bookings/${hold.bookingId}/deposit/local`, { method: "POST", headers });
+    assert.equal(opened.status, 200);
+    const openedBody = (await opened.json()) as {
+      status: string;
+      statusLabel: string;
+      kyc?: { status: string; fields: Array<{ key: string; type: string }> };
+    };
+    assert.equal(openedBody.status, "needs_information");
+    assert.equal(openedBody.kyc?.status, "needs_information");
+    assert.deepEqual(openedBody.kyc?.fields.map((field) => field.key), ["email", "birth_date", "country", "id_document"]);
+    assert.equal(state.depositCalls, 0, "no SEP-6 deposit opens before identity is accepted");
+
+    // The GET KYC route exposes only status + field metadata.
+    const infoResponse = await app.request(`/bookings/${hold.bookingId}/kyc`, { headers });
+    assert.equal(infoResponse.status, 200);
+    const infoBody = (await infoResponse.json()) as { status: string; fields: Array<{ key: string }> };
+    assert.equal(infoBody.status, "needs_information");
+    assert.equal(infoBody.fields.length, 4);
+
+    // Invalid values are rejected locally before the anchor sees them.
+    const invalid = await app.request(`/bookings/${hold.bookingId}/kyc`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ fields: { email: "not-an-email-length-ok", country: "DE" } }),
+    });
+    assert.equal(invalid.status, 400);
+    const invalidBody = (await invalid.json()) as { code: string; details?: { issues?: Array<{ field: string }> } };
+    assert.equal(invalidBody.code, "INVALID_KYC_FIELDS");
+    assert.ok(invalidBody.details?.issues?.some((issue) => issue.field === "country"));
+    assert.equal(state.sep12PutCalls ?? 0, 0);
+
+    const form = new FormData();
+    form.set("email", "  kyc-secret@example.com ");
+    form.set("birth_date", "1990-02-28");
+    form.set("country", "TR");
+    form.set("id_document", new File(["kyc-secret-file"], "id.png", { type: "image/png" }));
+    const submitted = await app.request(`/bookings/${hold.bookingId}/kyc`, {
+      method: "POST",
+      headers: { authorization: headers.authorization ?? "" },
+      body: form,
+    });
+    assert.equal(submitted.status, 200);
+    const submittedBody = (await submitted.json()) as {
+      status: string;
+      statusLabel: string;
+      bankDetails: { organization?: string };
+    };
+    assert.equal(submittedBody.status, "waiting");
+    assert.equal(submittedBody.statusLabel, "Waiting for your transfer");
+    assert.equal(submittedBody.bankDetails.organization, "Mock Bank");
+    assert.equal(state.sep12PutCalls, 1);
+    assert.equal(state.depositCalls, 1, "acceptance resumes the deposit automatically");
+    const putBody = state.sep12PutBodies?.[0] as FormData;
+    assert.ok(putBody instanceof FormData);
+    assert.equal(putBody.get("account"), client);
+    assert.equal(putBody.get("email"), "kyc-secret@example.com");
+    assert.equal(putBody.get("birth_date"), "1990-02-28");
+    assert.equal(putBody.get("country"), "TR");
+    assert.equal((putBody.get("id_document") as File).name, "id.png");
+
+    // Pactly stores only status + timestamp -- never the submitted values.
+    const row = await getBookingById(result.db, hold.bookingId);
+    assert.equal(row?.kycStatus, "accepted");
+    assert.ok(row?.kycStatusUpdatedAt);
+    const persisted = JSON.stringify(row);
+    assert.equal(persisted.includes("kyc-secret@example.com"), false);
+    assert.equal(persisted.includes("kyc-secret-file"), false);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("processing identity pauses the deposit and a later poll resumes it once the anchor approves", async () => {
+  resetCaches();
+  const result = openTestDatabase();
+  try {
+    const client = Keypair.random().publicKey();
+    const hold = await seedHeldBooking(result, client);
+    await upsertAnchorJwt(result.db, { walletAddress: client, jwt: fakeJwt(client), expiresAt: Date.now() + 60_000, updatedAt: Date.now() });
+    const anchorServer = Keypair.random();
+    const state: RouterState = {
+      depositCalls: 0,
+      simulateCalls: 0,
+      txStatus: "pending_user_transfer_start",
+      sep12GetBody: { status: "PROCESSING" },
+    };
+    const app = createApp(result.db, {
+      localDepositDeps: { fetchImpl: makeRouter(anchorServer, state), hasTrustline: async () => true },
+    });
+    const headers = await authHeader(client);
+    const opened = await app.request(`/bookings/${hold.bookingId}/deposit/local`, { method: "POST", headers });
+    assert.equal(opened.status, 200);
+    const openedBody = (await opened.json()) as { status: string; statusLabel: string };
+    assert.equal(openedBody.status, "processing");
+    assert.equal(openedBody.statusLabel, "Your details are being checked");
+    assert.equal(state.depositCalls, 0);
+
+    const stillProcessing = await app.request(`/bookings/${hold.bookingId}/deposit/local`, { headers });
+    assert.equal(stillProcessing.status, 200);
+    assert.equal(((await stillProcessing.json()) as { status: string }).status, "processing");
+
+    state.sep12GetBody = { status: "ACCEPTED" };
+    const approved = await app.request(`/bookings/${hold.bookingId}/deposit/local`, { headers });
+    assert.equal(approved.status, 200);
+    const approvedBody = (await approved.json()) as { status: string; bankDetails: { iban?: string } };
+    assert.equal(approvedBody.status, "waiting");
+    assert.equal(approvedBody.bankDetails.iban, "TR000000000000000000000000");
+    assert.equal(state.depositCalls, 1);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("rejected identity is surfaced with the anchor's message and a 400 validation failure keeps the hold", async () => {
+  resetCaches();
+  const result = openTestDatabase();
+  try {
+    const client = Keypair.random().publicKey();
+    const hold = await seedHeldBooking(result, client);
+    await upsertAnchorJwt(result.db, { walletAddress: client, jwt: fakeJwt(client), expiresAt: Date.now() + 60_000, updatedAt: Date.now() });
+    const anchorServer = Keypair.random();
+    const state: RouterState = {
+      depositCalls: 0,
+      simulateCalls: 0,
+      txStatus: "pending_user_transfer_start",
+      sep12GetBody: {
+        status: "REJECTED",
+        message: "The ID document was unclear.",
+        fields: { email: { type: "string", description: "Email address" } },
+      },
+    };
+    const app = createApp(result.db, {
+      localDepositDeps: { fetchImpl: makeRouter(anchorServer, state), hasTrustline: async () => true },
+    });
+    const headers = await authHeader(client);
+    const opened = await app.request(`/bookings/${hold.bookingId}/deposit/local`, { method: "POST", headers });
+    assert.equal(opened.status, 200);
+    const body = (await opened.json()) as { status: string; reason?: string; kyc?: { fields: unknown[] } };
+    assert.equal(body.status, "rejected");
+    assert.equal(body.reason, "The ID document was unclear.");
+    assert.equal(body.kyc?.fields.length, 1);
+    assert.equal(state.depositCalls, 0);
+
+    const bad = await app.request(`/bookings/${hold.bookingId}/kyc`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ fields: { email: "x".repeat(600) } }),
+    });
+    assert.equal(bad.status, 400);
+    assert.equal(((await bad.json()) as { code: string }).code, "INVALID_KYC_FIELDS");
+    assert.equal(state.sep12PutCalls ?? 0, 0);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("post-approval new fields put the deposit back into needs-information instead of resuming", async () => {
+  resetCaches();
+  const result = openTestDatabase();
+  try {
+    const client = Keypair.random().publicKey();
+    const hold = await seedHeldBooking(result, client);
+    await upsertAnchorJwt(result.db, { walletAddress: client, jwt: fakeJwt(client), expiresAt: Date.now() + 60_000, updatedAt: Date.now() });
+    const anchorServer = Keypair.random();
+    const state: RouterState = {
+      depositCalls: 0,
+      simulateCalls: 0,
+      txStatus: "pending_user_transfer_start",
+      sep12GetBody: {
+        status: "ACCEPTED",
+        fields: { proof_of_address: { type: "string", description: "Proof of address" } },
+      },
+      sep12AfterPut: { status: "ACCEPTED" },
+    };
+    const app = createApp(result.db, {
+      localDepositDeps: { fetchImpl: makeRouter(anchorServer, state), hasTrustline: async () => true },
+    });
+    const headers = await authHeader(client);
+    const opened = await app.request(`/bookings/${hold.bookingId}/deposit/local`, { method: "POST", headers });
+    assert.equal(opened.status, 200);
+    const body = (await opened.json()) as { status: string; kyc?: { fields: Array<{ key: string }> } };
+    assert.equal(body.status, "needs_information");
+    assert.equal(body.kyc?.fields[0]?.key, "proof_of_address");
+    assert.equal(state.depositCalls, 0);
+
+    const submitted = await app.request(`/bookings/${hold.bookingId}/kyc`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ fields: { proof_of_address: "Utility bill" } }),
+    });
+    assert.equal(submitted.status, 200);
+    assert.equal(((await submitted.json()) as { status: string }).status, "waiting");
+    assert.equal(state.depositCalls, 1);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("KYC submission enforces expired anchor tokens, expired holds and upload size limits", async () => {
+  resetCaches();
+  const result = openTestDatabase();
+  try {
+    const client = Keypair.random().publicKey();
+    const hold = await seedHeldBooking(result, client);
+    const anchorServer = Keypair.random();
+    const state: RouterState = {
+      depositCalls: 0,
+      simulateCalls: 0,
+      txStatus: "pending_user_transfer_start",
+      sep12GetBody: {
+        status: "NEEDS_INFO",
+        fields: { id_document: { type: "binary", description: "ID document" } },
+      },
+    };
+    const fetchImpl = makeRouter(anchorServer, state);
+    const app = createApp(result.db, {
+      localDepositDeps: { fetchImpl, hasTrustline: async () => true },
+    });
+    const headers = await authHeader(client);
+
+    // No/expired anchor token -> 401.
+    const noToken = await app.request(`/bookings/${hold.bookingId}/kyc`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ fields: { id_document: { base64: "AQID" } } }),
+    });
+    assert.equal(noToken.status, 401);
+    assert.equal(((await noToken.json()) as { code: string }).code, "ANCHOR_AUTH_REQUIRED");
+
+    // Expired anchor token -> 401.
+    const now = Math.floor(Date.now() / 1000);
+    await upsertAnchorJwt(result.db, {
+      walletAddress: client,
+      jwt: fakeJwt(client, -60),
+      expiresAt: Date.now() - 60_000,
+      updatedAt: Date.now(),
+    });
+    const expiredToken = await app.request(`/bookings/${hold.bookingId}/kyc`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ fields: { id_document: { base64: "AQID" } } }),
+    });
+    assert.equal(expiredToken.status, 401);
+
+    // Valid token but expired hold -> 409 HOLD_EXPIRED.
+    await upsertAnchorJwt(result.db, {
+      walletAddress: client,
+      jwt: fakeJwt(client),
+      expiresAt: Date.now() + 60_000,
+      updatedAt: Date.now(),
+    });
+    const expiredHoldApp = createApp(result.db, {
+      localDepositDeps: { fetchImpl, hasTrustline: async () => true, now: () => (now + 2 * 60 * 60) * 1000 },
+    });
+    const expiredHold = await expiredHoldApp.request(`/bookings/${hold.bookingId}/kyc`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ fields: { id_document: { base64: "AQID" } } }),
+    });
+    assert.equal(expiredHold.status, 409);
+    assert.equal(((await expiredHold.json()) as { code: string }).code, "HOLD_EXPIRED");
+
+    // Oversized binary -> 413 before any anchor PUT.
+    const oversizedForm = new FormData();
+    oversizedForm.set("id_document", new File([new Uint8Array(5 * 1024 * 1024 + 1)], "big.bin"));
+    const oversized = await app.request(`/bookings/${hold.bookingId}/kyc`, {
+      method: "POST",
+      headers: { authorization: headers.authorization ?? "" },
+      body: oversizedForm,
+    });
+    assert.equal(oversized.status, 413);
+    assert.equal(((await oversized.json()) as { code: string }).code, "KYC_FILE_TOO_LARGE");
+    assert.equal(state.sep12PutCalls ?? 0, 0);
   } finally {
     closeDatabase(result);
   }

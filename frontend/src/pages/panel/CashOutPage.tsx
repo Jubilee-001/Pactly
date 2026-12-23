@@ -5,14 +5,17 @@ import { BankIcon, StorefrontIcon } from "@phosphor-icons/react";
 import { ApiError } from "../../api/client";
 import {
   getCashOut,
+  getProviderKyc,
   requestCashOutAnchorChallenge,
   startCashOut,
   submitCashOut,
+  submitProviderKyc,
   useCashOutBalance,
   useCashOuts,
   verifyCashOutAnchorChallenge,
 } from "../../api/hooks";
-import type { CashOutView } from "../../api/types";
+import type { CashOutKycResponse, CashOutView } from "../../api/types";
+import { Sep12KycForm } from "../../components/Sep12KycForm";
 import { PageMasthead } from "../../components/PageMasthead";
 import { SignInPanel } from "../../components/SignInPanel";
 import { formatMoney, parseDecimalToSmallestUnit } from "../../lib/money";
@@ -46,6 +49,15 @@ function cashOutErrorMessage(error: unknown): string {
     if (error.code === "CASH_OUT_NOT_FOUND") {
       return "That cash-out could not be found.";
     }
+    if (error.code === "INVALID_KYC_FIELDS") {
+      return error.message;
+    }
+    if (error.code === "KYC_FILE_TOO_LARGE") {
+      return "That file is too large. Choose a smaller file.";
+    }
+    if (error.code === "ANCHOR_AUTH_REQUIRED") {
+      return "Your bank sign-in expired. Try again to reconnect.";
+    }
     return error.message;
   }
   return error instanceof Error ? error.message : "Connection dropped. Nothing has moved.";
@@ -53,9 +65,11 @@ function cashOutErrorMessage(error: unknown): string {
 
 export function CashOutPage() {
   const [session, setSession] = useState<Session | undefined>(() => getSession());
+  const [error, setError] = useState<string | undefined>(undefined);
   const [amount, setAmount] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; alert?: boolean } | undefined>();
+  const [pendingKyc, setPendingKyc] = useState<CashOutKycResponse | undefined>();
 
   const balanceQuery = useCashOutBalance(session);
   const cashOutsQuery = useCashOuts(session);
@@ -65,19 +79,45 @@ export function CashOutPage() {
     setSession(undefined);
   }
 
-  const cashOuts = cashOutsQuery.data?.cashOuts ?? [];
+  const cashOuts: CashOutView[] = cashOutsQuery.data?.cashOuts ?? [];
+  const pendingCashOut = cashOuts.find(
+    (cashOut: CashOutView) =>
+      cashOut.status === "needs_information" || cashOut.status === "processing" || cashOut.status === "rejected",
+  );
   const pendingKey = cashOuts
-    .filter((cashOut) => cashOut.status === "sent" || cashOut.status === "waiting")
-    .map((cashOut) => cashOut.id)
+    .filter(
+      (cashOut: CashOutView) =>
+        cashOut.status === "sent"
+        || cashOut.status === "waiting"
+        || cashOut.status === "needs_information"
+        || cashOut.status === "processing"
+        || cashOut.status === "rejected",
+    )
+    .map((cashOut: CashOutView) => cashOut.id)
     .join(",");
 
   // "Sent" is not the end: the bank still has to pay out. Poll only the
-  // cash-outs that can still move, and stop as soon as they are settled.
+  // cash-outs that can still move (including identity review), and stop as
+  // soon as they are settled. If identity approval arrives while the page is
+  // open, the resumed cash-out's unsigned payment is signed and submitted
+  // automatically.
   useEffect(() => {
     if (!session || !pendingKey) return;
     const ids = pendingKey.split(",");
     const interval = setInterval(() => {
-      void Promise.all(ids.map((id) => getCashOut(id, session).catch(() => undefined))).then(() => {
+      void Promise.all(
+        ids.map(async (id: string) => {
+          const view = await getCashOut(id, session).catch(() => undefined);
+          if (view?.unsignedXdr && view.status === "awaiting_signature") {
+            try {
+              await signAndSubmitCashOut(session, id, view.unsignedXdr);
+            } catch {
+              /* the next poll can retry once the wallet is available */
+            }
+          }
+          return view;
+        }),
+      ).then(() => {
         void cashOutsQuery.refetch();
       });
     }, 4000);
@@ -86,6 +126,31 @@ export function CashOutPage() {
     // identity every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingKey, session]);
+
+  // Reloading the page with a pending identity request fetches its current
+  // outstanding fields (and resumes automatically if already approved).
+  const pendingKycId = pendingCashOut?.id;
+  useEffect(() => {
+    if (!session || !pendingKycId) return;
+    if (pendingKyc?.cashOutId === pendingKycId && pendingKyc.status !== "accepted") return;
+    let cancelled = false;
+    void getProviderKyc(pendingKycId, session)
+      .then(async (result) => {
+        if (cancelled) return;
+        if (result.unsignedXdr && result.cashOutId && result.status === "accepted") {
+          setPendingKyc(undefined);
+          await signAndSubmitCashOut(session, result.cashOutId, result.unsignedXdr);
+          await Promise.all([cashOutsQuery.refetch(), balanceQuery.refetch()]);
+          return;
+        }
+        setPendingKyc(result);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingKycId, session]);
 
   const balance = balanceQuery.data;
   const balanceUnits = useMemo(() => BigInt(balance?.balance ?? "0"), [balance?.balance]);
@@ -107,6 +172,61 @@ export function CashOutPage() {
     return true;
   }
 
+  async function signAndSubmitCashOut(
+    activeSession: Session,
+    cashOutId: string,
+    unsignedXdr: string,
+  ): Promise<boolean> {
+    let signed: string;
+    try {
+      signed = await signXdr(unsignedXdr, activeSession.walletAddress);
+    } catch {
+      setNotice({
+        text: "Signing was cancelled. Your cash-out is saved -- you can finish it from the list below.",
+        alert: true,
+      });
+      await cashOutsQuery.refetch();
+      return false;
+    }
+    const view = await submitCashOut(cashOutId, signed, activeSession);
+    setNotice({
+      text: view.status === "paid_out" ? "Paid out." : "Sent. Waiting for the bank to finish your payout.",
+      alert: false,
+    });
+    setPendingKyc(undefined);
+    await Promise.all([cashOutsQuery.refetch(), balanceQuery.refetch()]);
+    return true;
+  }
+
+  async function handleSubmitKyc(fields: Record<string, string | File>): Promise<void> {
+    if (!session || busy) return;
+    setBusy(true);
+    setNotice(undefined);
+    try {
+      const result = await submitProviderKyc(fields, pendingKyc?.cashOutId ?? pendingCashOut?.id, session);
+      if (result.unsignedXdr && result.cashOutId) {
+        await signAndSubmitCashOut(session, result.cashOutId, result.unsignedXdr);
+        return;
+      }
+      setPendingKyc(result);
+      setNotice({
+        text:
+          result.status === "processing"
+            ? "Your details are being checked. We'll continue automatically once approved."
+            : result.status === "rejected"
+              ? result.message ?? "Your details weren't accepted. Check them and try again."
+              : "More information is needed before the cash-out can continue.",
+        alert: result.status === "rejected",
+      });
+      await cashOutsQuery.refetch();
+    } catch (error) {
+      setNotice({ text: cashOutErrorMessage(error), alert: true });
+      throw error;
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleStart(): Promise<void> {
     if (!session || busy) return;
     const smallest = parseDecimalToSmallestUnit(amount);
@@ -120,24 +240,26 @@ export function CashOutPage() {
       const authenticated = await ensureAnchorAuth(session);
       if (!authenticated) return;
       const started = await startCashOut(smallest, session);
-      let signed: string;
-      try {
-        signed = await signXdr(started.unsignedXdr, session.walletAddress);
-      } catch {
+      if ("kyc" in started) {
+        setPendingKyc({
+          ...started.kyc,
+          cashOutId: started.cashOutId,
+          cashOut: started.cashOut,
+        });
         setNotice({
-          text: "Signing was cancelled. Your cash-out is saved -- you can finish it from the list below.",
-          alert: true,
+          text:
+            started.kyc.status === "processing"
+              ? "Your details are being checked. We'll continue automatically once approved."
+              : started.kyc.status === "rejected"
+                ? started.kyc.message ?? "Your details weren't accepted. Check them and try again."
+                : "More information is needed before the cash-out can continue.",
+          alert: started.kyc.status === "rejected",
         });
         await cashOutsQuery.refetch();
         return;
       }
-      const view = await submitCashOut(started.cashOutId, signed, session);
-      setNotice({ text: "Sent. Waiting for the bank to finish your payout.", alert: false });
       setAmount("");
-      await Promise.all([cashOutsQuery.refetch(), balanceQuery.refetch()]);
-      if (view.status === "paid_out") {
-        setNotice({ text: "Paid out.", alert: false });
-      }
+      await signAndSubmitCashOut(session, started.cashOutId, started.unsignedXdr);
     } catch (error) {
       setNotice({ text: cashOutErrorMessage(error), alert: true });
     } finally {
@@ -234,6 +356,28 @@ export function CashOutPage() {
             </>
           )}
 
+          {(() => {
+            const activeKyc = pendingKyc ?? pendingCashOut?.kyc;
+            if (!activeKyc) return null;
+            if (activeKyc.status === "processing") {
+              return (
+                <p className="banner" role="status">
+                  Your details are being checked. This usually takes a moment — we'll continue automatically once approved.
+                </p>
+              );
+            }
+            if (activeKyc.status === "needs_information" || activeKyc.status === "rejected") {
+              return (
+                <Sep12KycForm
+                  fields={activeKyc.fields}
+                  kyc={activeKyc}
+                  busy={busy}
+                  onSubmit={handleSubmitKyc}
+                />
+              );
+            }
+            return null;
+          })()}
           {notice && (
             <p className={`banner${notice.alert ? " banner--alert" : ""}`} role="status" aria-live="polite">
               {notice.text}

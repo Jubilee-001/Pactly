@@ -46,12 +46,14 @@ import {
   type SingleReleaseMilestone,
 } from "@trustless-work/escrow-js";
 
-import { callTrustlessWork } from "./client.js";
+import { callTrustlessWork, TRUSTLESS_WORK_TIMEOUT_MS } from "./client.js";
 import { EscrowConfigError, EscrowRequestError } from "./errors.js";
 import { config } from "../../config.js";
 import {
   getBookingById,
+  getBookingForReconciliation,
   getReconcilableBookings,
+  recordEscrowReconciledAtSync,
   recordVerifiedSessionCountedSync,
   updateEscrowStateIfNotTerminalSync,
   TERMINAL_ESCROW_STATES,
@@ -477,6 +479,7 @@ export interface EscrowReadDeps {
   apiKey: string;
   platformId: string;
   platformAddress: string;
+  timeoutMs: number;
   listEscrows: (params: ListEscrowsParams) => Promise<ListEscrowsResponse>;
 }
 
@@ -485,6 +488,7 @@ function defaultReadDeps(overrides: Partial<EscrowReadDeps>): EscrowReadDeps {
   const apiKey = overrides.apiKey ?? config.trustlessWorkApiKey;
   const platformId = overrides.platformId ?? config.trustlessWorkPlatformId;
   const platformAddress = overrides.platformAddress ?? config.trustlessWorkPlatformAddress;
+  const timeoutMs = overrides.timeoutMs ?? TRUSTLESS_WORK_TIMEOUT_MS;
 
   let client: TrustlessWorkClient | undefined;
   const getClient = (): TrustlessWorkClient => {
@@ -500,7 +504,7 @@ function defaultReadDeps(overrides: Partial<EscrowReadDeps>): EscrowReadDeps {
           "reconciler (see .env.example).",
       );
     }
-    client ??= new TrustlessWorkClient({ baseURL: apiUrl, apiKey });
+    client ??= new TrustlessWorkClient({ baseURL: apiUrl, apiKey, timeoutMs });
     return client;
   };
 
@@ -509,6 +513,7 @@ function defaultReadDeps(overrides: Partial<EscrowReadDeps>): EscrowReadDeps {
     apiKey,
     platformId,
     platformAddress,
+    timeoutMs,
     listEscrows: overrides.listEscrows ?? ((params) => getClient().rest.listEscrows(params)),
   };
 }
@@ -557,6 +562,10 @@ export async function fetchOwnedEscrows(
 export interface ReconcilerDeps {
   db: Db;
   listEscrows: (params: ListEscrowsParams) => Promise<ListEscrowsResponse>;
+  /** Set only for a caller-requested refresh; periodic runs remain batched. */
+  bookingId?: string;
+  /** UTC epoch seconds override for deterministic callers and tests. */
+  now?: number;
   /** Pactly's own Stellar account -- defaults to `config
    * .trustlessWorkPlatformAddress`. Passed through to
    * `checkEscrowMatchesBooking` for every row this run processes; empty
@@ -588,9 +597,11 @@ export interface RunReconcilerResult {
  * once or several times, against a real temporary database.
  */
 export async function runReconcilerOnce(deps: ReconcilerDeps): Promise<RunReconcilerResult> {
-  const { db, listEscrows, log = defaultLog, platformAddress = config.trustlessWorkPlatformAddress } = deps;
+  const { db, listEscrows, bookingId, log = defaultLog, platformAddress = config.trustlessWorkPlatformAddress } = deps;
 
-  const candidates = await getReconcilableBookings(db);
+  const candidates = bookingId
+    ? [await getBookingForReconciliation(db, bookingId)].filter((candidate) => candidate !== undefined)
+    : await getReconcilableBookings(db);
   let applied = 0;
   let duplicates = 0;
   let anomalies = 0;
@@ -621,6 +632,14 @@ export async function runReconcilerOnce(deps: ReconcilerDeps): Promise<RunReconc
     else if (outcome === "duplicate") duplicates += 1;
     else if (outcome === "anomaly") anomalies += 1;
     else skipped += 1;
+  }
+
+  const reconciledAt = deps.now ?? Math.floor(Date.now() / 1000);
+  for (const candidate of candidates) {
+    const contractId = candidate.booking.escrowContractId;
+    if (contractId) {
+      recordEscrowReconciledAtSync(db, candidate.booking.id, contractId, reconciledAt);
+    }
   }
 
   return { applied, duplicates, anomalies, skipped };

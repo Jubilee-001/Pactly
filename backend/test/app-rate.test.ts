@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { createApp } from "../src/app.js";
 import { resetSep38CacheForTests, type Sep38FetchLike } from "../src/anchor/sep38.js";
 import { resetUsdcAssetCacheForTests } from "../src/anchor/usdc.js";
+import { clearCacheMemoryForTests } from "../src/cache/store.js";
 import { RateUnavailableError, getTryRate, resetRateCacheForTests } from "../src/services/rate.js";
 import { openTestDatabase, closeDatabase } from "./helpers.js";
 
@@ -71,6 +72,33 @@ test("GET /rate returns TRY per 1 USDC from a 1-USDC SEP-38 price, cached across
     assert.equal(second.status, 200);
     assert.deepEqual(await second.json(), body);
     assert.equal(state.priceCalls, 1);
+    assert.match(first.headers.get("cache-control") ?? "", /max-age=60/);
+    assert.equal(first.headers.get("x-cache"), "MISS");
+    assert.equal(second.headers.get("x-cache"), "HIT");
+    assert.ok(Number(second.headers.get("age")) >= 0);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("a second app instance over the same database serves the cached rate without a fetch", async () => {
+  resetCaches();
+  const result = openTestDatabase();
+  try {
+    const state = { priceCalls: 0, priceUrls: [] as string[], fail: false, buyAmount: "41.20" };
+    const firstApp = createApp(result.db, { rateFetchImpl: makeFetch(state) });
+    const first = await firstApp.request("/rate");
+    assert.equal(first.status, 200);
+    assert.equal(state.priceCalls, 1);
+
+    // Simulate a fresh serverless invocation: no in-memory layer, same DB.
+    clearCacheMemoryForTests();
+    const secondApp = createApp(result.db, { rateFetchImpl: makeFetch(state) });
+    const second = await secondApp.request("/rate");
+    assert.equal(second.status, 200);
+    assert.equal(((await second.json()) as { rate: string }).rate, "41.20");
+    assert.equal(state.priceCalls, 1, "the second app read the rate from the database");
+    assert.equal(second.headers.get("x-cache"), "HIT");
   } finally {
     closeDatabase(result);
   }
@@ -122,15 +150,41 @@ test("getTryRate serves the last good rate once the cache is stale and the ancho
   const stale = await getTryRate({ fetchImpl, now: clock });
   assert.deepEqual(stale, fresh, "the last good value, with its original quotedAt");
 
+  // A stale hit serves immediately while the refresh runs in the background.
+  await new Promise((resolve) => setTimeout(resolve, 0));
   state.fail = false;
   state.buyAmount = "42.00";
   resetSep38CacheForTests();
   resetUsdcAssetCacheForTests();
-  const refreshed = await getTryRate({ fetchImpl, now: clock });
+  const duringRefresh = await getTryRate({ fetchImpl, now: clock });
+  assert.equal(duringRefresh.rate, "41.20", "stale value returned at once");
+  let refreshed = duringRefresh;
+  for (let attempt = 0; attempt < 100 && refreshed.rate !== "42.00"; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    refreshed = await getTryRate({ fetchImpl, now: clock });
+  }
   assert.equal(refreshed.rate, "42.00");
   assert.equal(refreshed.quotedAt, Math.floor(now / 1000));
 
   resetRateCacheForTests();
   state.fail = true;
   await assert.rejects(getTryRate({ fetchImpl, now: clock }), RateUnavailableError);
+});
+
+test("getTryRate rejects an invalid zero rate and keeps the previous good value while stale", async () => {
+  resetCaches();
+  const state = { priceCalls: 0, priceUrls: [] as string[], fail: false, buyAmount: "41.20" };
+  const fetchImpl = makeFetch(state);
+  let now = 1_700_000_000_000;
+  const clock = () => now;
+  const good = await getTryRate({ fetchImpl, now: clock });
+
+  now += 61_000;
+  state.buyAmount = "0.00";
+  resetSep38CacheForTests();
+  resetUsdcAssetCacheForTests();
+  const stale = await getTryRate({ fetchImpl, now: clock });
+  assert.deepEqual(stale, good);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal((await getTryRate({ fetchImpl, now: clock })).rate, "41.20");
 });

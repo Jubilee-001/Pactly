@@ -7,11 +7,19 @@ import { PageMasthead } from "../../components/PageMasthead";
 import { SignInPanel } from "../../components/SignInPanel";
 import {
   closeProviderDate,
+  useClosedDates,
+  useCloseDate,
   useOwnProviderProfile,
+  useReopenDate,
   useTryRate,
   useUpdateProviderAvailability,
+  useUpdateProviderBreaks,
+  useUpdateProviderProfile,
   useUpdateProviderRules,
+  useUpdateProviderTimezone,
 } from "../../api/hooks";
+import type { ProviderBreak } from "../../api/types";
+import { formatSlotTime } from "../../lib/time";
 import { TryAmount } from "../../components/TryAmount";
 import { currencyToUsdcSmallestUnit, usdcToCurrency } from "../../lib/money";
 import { getSession, signOut, type Session } from "../../wallet";
@@ -24,6 +32,8 @@ const GRID_STEP_MINUTES = 15;
 interface GridDay {
   dayLabel: string;
   cells: number[];
+  /** The appointment buffer at the end of the day; shown, not selectable. */
+  gapCells: number[];
 }
 
 /**
@@ -35,7 +45,7 @@ interface GridDay {
  * demo's Istanbul, UTC+3) and an accepted simplification for this story's
  * grid (no frontend test runner; manual verification only).
  */
-function buildGridDays(now: number, timeZone?: string): GridDay[] {
+function buildGridDays(now: number, timeZone?: string, bufferMinutes = 0): GridDay[] {
   const days: GridDay[] = [];
   const today = new Date();
   today.setHours(0, 0, 0, 0);
@@ -51,7 +61,16 @@ function buildGridDays(now: number, timeZone?: string): GridDay[] {
         cells.push(startsAt);
       }
     }
-    if (cells.length > 0) {
+    // Add buffer gap cells at the end of the day's available slots.
+    // When bufferMinutes is 0, no gap cells are added.
+    const gapCells: number[] = [];
+    if (bufferMinutes > 0) {
+      const gapCount = Math.ceil(bufferMinutes / GRID_STEP_MINUTES);
+      // Gap cells are the last `gapCount` cells before 20:00.
+      const startIndex = Math.max(0, cells.length - gapCount);
+      gapCells.push(...cells.slice(startIndex));
+    }
+    if (cells.length > 0 || gapCells.length > 0) {
       days.push({
                         dayLabel: dayDate.toLocaleDateString(undefined, {
                   weekday: "short",
@@ -60,6 +79,7 @@ function buildGridDays(now: number, timeZone?: string): GridDay[] {
                   ...(timeZone ? { timeZone } : {}),
                 }),
         cells,
+        gapCells,
       });
     }
   }
@@ -154,10 +174,10 @@ export function AvailabilityPage() {
   const updateRules = useUpdateProviderRules(session);
   const updateAvailability = useUpdateProviderAvailability(session);
   const updateProfile = useUpdateProviderProfile(session);
+  const updateTimezone = useUpdateProviderTimezone(session);
+  const updateBreaks = useUpdateProviderBreaks(session);
   const closedDatesQuery = useClosedDates(session);
-  const closeDateMutation = useCloseDate(session);
-  const reopenDateMutation = useReopenDate(session);
-  const { rate } = useTryRate();
+  const { rate, currency, decimals, isFallback } = useTryRate();
 
   // The price is stored in USDC smallest units (AD-7) but typed in TRY.
   // Until the provider actually edits the field, what it shows is *derived*
@@ -170,12 +190,31 @@ export function AvailabilityPage() {
   const [depositRatePercentInput, setDepositRatePercentInput] = useState("");
   const [cancellationWindowInput, setCancellationWindowInput] = useState("");
   const [bufferMinutesInput, setBufferMinutesInput] = useState("");
+  const [reminderTimingInput, setReminderTimingInput] = useState<"day-before" | "same-morning">("day-before");
   const [maxBookingDaysInput, setMaxBookingDaysInput] = useState("");
   const [selectedSlots, setSelectedSlots] = useState<Set<number>>(new Set());
+  const [timezoneInput, setTimezoneInput] = useState("");
+  const [breaks, setBreaks] = useState<ProviderBreak[]>([]);
+  const [breakWeekday, setBreakWeekday] = useState(1);
+  const [breakStart, setBreakStart] = useState("13:00");
+  const [breakEnd, setBreakEnd] = useState("14:00");
+  const [editTitle, setEditTitle] = useState("");
+  const [editBio, setEditBio] = useState("");
+  const [editLanguages, setEditLanguages] = useState("");
+  const [editSessionLength, setEditSessionLength] = useState("");
+  const [editLocation, setEditLocation] = useState("");
+  const [exportFrom, setExportFrom] = useState(() => toDateInput(Date.now() - 6 * 24 * 60 * 60 * 1000));
+  const [exportTo, setExportTo] = useState(() => toDateInput(Date.now()));
+  const [exportError, setExportError] = useState<string | undefined>(undefined);
+  const [exporting, setExporting] = useState(false);
+  const [editNoticeText, setEditNoticeText] = useState("");
+  const [editNoticeEndDate, setEditNoticeEndDate] = useState("");
   const [closeDate, setCloseDate] = useState("");
+  const [closeEndDate, setCloseEndDate] = useState("");
   const [closeBusy, setCloseBusy] = useState(false);
   const [closeResult, setCloseResult] = useState<Awaited<ReturnType<typeof closeProviderDate>> | undefined>();
   const [closeError, setCloseError] = useState<string | undefined>();
+  const [editWeekday, setEditWeekday] = useState<number | undefined>(undefined);
 
   // Seeds local form state only the first time a profile loads, or when it
   // switches to a *different* profile (a new sign-in) -- never on every
@@ -193,22 +232,26 @@ export function AvailabilityPage() {
       setDepositRatePercentInput(String(profileQuery.data.depositRateBps / 100));
       setCancellationWindowInput(String(profileQuery.data.cancellationWindowHours));
       setBufferMinutesInput(String(profileQuery.data.bufferMinutes));
+      setReminderTimingInput(profileQuery.data.reminderTiming ?? "day-before");
       setMaxBookingDaysInput(
         profileQuery.data.maxBookingDaysAhead == null
           ? ""
           : String(profileQuery.data.maxBookingDaysAhead),
       );
+      setTimezoneInput(profileQuery.data.timezone);
       setSelectedSlots(new Set(profileQuery.data.slots));
+      setBreaks(profileQuery.data.breaks ?? []);
       setEditTitle(profileQuery.data.title);
       setEditBio(profileQuery.data.bio ?? "");
       setEditLanguages((profileQuery.data.languages ?? []).join(", "));
       setEditSessionLength(String(profileQuery.data.sessionLengthMinutes));
       setEditLocation(profileQuery.data.location);
+      setEditNoticeText(profileQuery.data.noticeText ?? "");
+      setEditNoticeEndDate(String(profileQuery.data.noticeEndDate ?? ""));
     }
   }, [profileQuery.data]);
 
   const now = useMemo(() => Math.floor(Date.now() / 1000), []);
-  const gridDays = useMemo(() => buildGridDays(now), [now]);
   const sessionSeconds = (profileQuery.data?.sessionLengthMinutes ?? 30) * 60;
 
   function handleSignOut(): void {
@@ -230,6 +273,8 @@ export function AvailabilityPage() {
   const depositRateBps = Number.isFinite(depositRatePercent) ? Math.round(depositRatePercent * 100) : Number.NaN;
   const cancellationWindowHours = Number(cancellationWindowInput);
   const bufferMinutes = Number(bufferMinutesInput);
+  const shopTimezone = profileQuery.data?.timezone;
+  const gridDays = useMemo(() => buildGridDays(now, shopTimezone, bufferMinutes), [now, shopTimezone, bufferMinutes]);
   const maxBookingDaysAhead = maxBookingDaysInput.trim() === ""
     ? null
     : Number(maxBookingDaysInput);
@@ -262,6 +307,7 @@ export function AvailabilityPage() {
         cancellationWindowHours,
         maxBookingDaysAhead,
         bufferMinutes,
+        reminderTiming: reminderTimingInput,
       });
       // Only the rules form's own fields -- an unsaved slot selection in
       // the availability grid below must survive this save untouched. The
@@ -271,6 +317,7 @@ export function AvailabilityPage() {
       setDepositRatePercentInput(String(saved.depositRateBps / 100));
       setCancellationWindowInput(String(saved.cancellationWindowHours));
       setBufferMinutesInput(String(saved.bufferMinutes));
+      setReminderTimingInput(saved.reminderTiming ?? "day-before");
       setMaxBookingDaysInput(
         saved.maxBookingDaysAhead == null ? "" : String(saved.maxBookingDaysAhead),
       );
@@ -384,7 +431,10 @@ export function AvailabilityPage() {
 
   async function handleSaveAvailability(): Promise<void> {
     try {
-      const saved = await updateAvailability.mutateAsync([...selectedSlots].sort((a, b) => a - b));
+      const saved = await updateAvailability.mutateAsync({
+        slots: [...selectedSlots].sort((a, b) => a - b),
+        weekday: editWeekday,
+      });
       // Only the slot selection -- an unsaved edit in the rules form above
       // must survive this save untouched.
       setSelectedSlots(new Set(saved.slots));
@@ -394,13 +444,47 @@ export function AvailabilityPage() {
     }
   }
 
+  const profileErrorDetails =
+    updateProfile.error instanceof ApiError ? (updateProfile.error.details as Record<string, string> | undefined) : undefined;
+  const profileNotApproved =
+    updateProfile.error instanceof ApiError && updateProfile.error.code === "NOT_APPROVED";
+
+  async function handleSaveProfile(event: React.FormEvent): Promise<void> {
+    event.preventDefault();
+    try {
+      const saved = await updateProfile.mutateAsync({
+        title: editTitle,
+        bio: editBio,
+        languages: editLanguages
+          .split(",")
+          .map((language) => language.trim())
+          .filter(Boolean),
+        sessionLengthMinutes: Number(editSessionLength),
+        location: editLocation,
+      });
+      setEditTitle(saved.title);
+      setEditBio(saved.bio ?? "");
+      setEditLanguages((saved.languages ?? []).join(", "));
+      setEditSessionLength(String(saved.sessionLengthMinutes));
+      setEditLocation(saved.location);
+    } catch {
+      // Surfaced through `updateProfile.error`/`profileErrorDetails`.
+    }
+  }
+
   async function handleCloseDate(): Promise<void> {
     if (!session || !closeDate) return;
+    const endDate = closeEndDate || closeDate;
+    if (endDate < closeDate) {
+      setCloseResult(undefined);
+      setCloseError("The end date cannot be before the start date.");
+      return;
+    }
     setCloseBusy(true);
     setCloseError(undefined);
     setCloseResult(undefined);
     try {
-      const result = await closeProviderDate(closeDate, session);
+      const result = await closeProviderDate(closeDate, session, endDate);
       setCloseResult(result);
       // The closed date's slots are gone server-side -- refresh the grid so
       // the panel stops showing them as selected.
@@ -545,6 +629,21 @@ export function AvailabilityPage() {
             <label htmlFor="profile-location">How to find the shop</label>
             <input id="profile-location" value={editLocation} onChange={(event) => setEditLocation(event.target.value)} />
           </div>
+          <div className="field">
+            <label htmlFor="profile-notice-text">Notice text</label>
+            <textarea id="profile-notice-text" rows={2} value={editNoticeText} onChange={(event) => setEditNoticeText(event.target.value)} />
+            <small className="field__error">Leave blank to clear the notice</small>
+          </div>
+          <div className="field">
+            <label htmlFor="profile-notice-end-date">Notice end date (epoch seconds)</label>
+            <input
+              id="profile-notice-end-date"
+              inputMode="numeric"
+              value={editNoticeEndDate}
+              onChange={(event) => setEditNoticeEndDate(event.target.value)}
+            />
+            <small className="field__error">Leave blank to clear the notice after saving</small>
+          </div>
           <button type="submit" className="button-primary" disabled={updateProfile.isPending}>
             {updateProfile.isPending ? "Saving…" : "Save profile"}
           </button>
@@ -610,6 +709,17 @@ export function AvailabilityPage() {
               onChange={(event) => setBufferMinutesInput(event.target.value)}
             />
             {rulesErrorDetails?.bufferMinutes && <span className="field__error">{rulesErrorDetails.bufferMinutes}</span>}
+          </div>
+          <div className="field">
+            <label htmlFor="reminderTiming">Appointment reminder timing</label>
+            <select
+              id="reminderTiming"
+              value={reminderTimingInput}
+              onChange={(event) => setReminderTimingInput(event.target.value as "day-before" | "same-morning")}
+            >
+              <option value="day-before">Day before (default)</option>
+              <option value="same-morning">Morning of appointment</option>
+            </select>
           </div>
           <div className="field">
             <label htmlFor="maxBookingDaysAhead">Maximum days clients may book ahead</label>
@@ -788,9 +898,39 @@ export function AvailabilityPage() {
                     </button>
                   );
                 })}
+                {day.gapCells.map((cell) => {
+                  // Gap cells are non-selectable display elements only.
+                  return (
+                    <span
+                      key={cell}
+                      className="availability-cell tabular-nums availability-cell--gap"
+                    >
+                      {formatSlotTime(cell, profile.timezone)}
+                    </span>
+                  );
+                })}
               </div>
             </div>
           ))}
+        </div>
+        <div style={{ display: "flex", gap: "var(--space-3)", marginBottom: "var(--space-4)" }}>
+          <div className="field" style={{ minWidth: "120px" }}>
+            <label htmlFor="edit-weekday">Edit weekday</label>
+            <select id="edit-weekday" value={editWeekday !== undefined ? WEEKDAY_LABELS[editWeekday] : ""} onChange={(event) => setEditWeekday(event.target.value === "" ? undefined : WEEKDAY_LABELS.indexOf(event.target.value))}>
+              <option value="">All weekdays</option>
+              {WEEKDAY_LABELS.map((label, value) => (
+                <option key={label} value={value}>{label}</option>
+              ))}
+            </select>
+          </div>
+          <button
+            type="button"
+            className="button-ghost"
+            style={{ minWidth: "120px" }}
+            onClick={() => setEditWeekday(undefined)}
+          >
+            Clear selection
+          </button>
         </div>
         <button
           type="button"
@@ -804,15 +944,26 @@ export function AvailabilityPage() {
       </section>
 
       <section className="card" style={{ marginTop: "var(--space-6)" }}>
-        <h2 style={{ fontSize: "var(--text-18)", marginTop: 0 }}>Close a whole date</h2>
+        <h2 style={{ fontSize: "var(--text-18)", marginTop: 0 }}>Close dates</h2>
         <p>
-          Closing a date removes its open slots and releases any unpaid holds on that date. Those clients see that you
+          Close one date or a run of dates (up to 31, start and end included). Closing removes those dates' open slots
+          and releases any unpaid holds on them; your weekly pattern after the end date stays as it is. Those clients see that you
           closed the date, and no deposit is taken from them. A booking whose deposit is already locked is never released
           — resolve it from Bookings.
         </p>
         <div className="field">
-          <label htmlFor="close-date">Date to close</label>
+          <label htmlFor="close-date">Start date</label>
           <input id="close-date" type="date" value={closeDate} onChange={(event) => setCloseDate(event.target.value)} />
+        </div>
+        <div className="field">
+          <label htmlFor="close-end-date">End date (optional, inclusive)</label>
+          <input
+            id="close-end-date"
+            type="date"
+            value={closeEndDate}
+            min={closeDate || undefined}
+            onChange={(event) => setCloseEndDate(event.target.value)}
+          />
         </div>
         <button
           type="button"
@@ -820,7 +971,7 @@ export function AvailabilityPage() {
           onClick={() => void handleCloseDate()}
           disabled={closeBusy || closeDate === ""}
         >
-          {closeBusy ? "Closing…" : "Close this date"}
+          {closeBusy ? "Closing…" : closeEndDate && closeEndDate !== closeDate ? "Close these dates" : "Close this date"}
         </button>
 
         {closeError && (
@@ -831,7 +982,7 @@ export function AvailabilityPage() {
         {closeResult && (
           <div className="banner" role="status" style={{ marginTop: "var(--space-4)" }}>
             <p>
-              Closed {closeResult.date}. {closeResult.releasedHoldCount} unpaid{" "}
+              Closed {closeResult.dayCount > 1 ? `${closeResult.date} to ${closeResult.endDate}` : closeResult.date}.{" "}{closeResult.releasedHoldCount} unpaid{" "}
               {closeResult.releasedHoldCount === 1 ? "hold was" : "holds were"} released — no deposit was taken.{" "}
               {closeResult.closedSlotCount} open {closeResult.closedSlotCount === 1 ? "slot was" : "slots were"} removed.
             </p>

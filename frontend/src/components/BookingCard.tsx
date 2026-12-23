@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Link } from "react-router";
 
 import { BookingActions } from "./BookingActions";
@@ -26,6 +27,8 @@ export interface BookingCardProps {
   id: string;
   /** UTC epoch seconds -- `null` only for a pre-3.4 booking with no slot. */
   slotStartsAt: number | null;
+  /** UTC epoch seconds -- dispute opening deadline calculated by the server. */
+  disputeDeadline: number | null;
   deposit: Money;
   balance: Money;
   escrowState: "locked" | "released" | "refunded" | null;
@@ -36,6 +39,11 @@ export interface BookingCardProps {
   balanceState: BalanceState;
   /** UTC epoch seconds. */
   cancelDeadline: number;
+  /** UTC epoch seconds from the booking payload -- keeps the free-cancel
+   * countdown and the cancel action aligned with the server's clock. */
+  serverTime: number;
+  /** UTC epoch seconds -- when the provider marked the client as arrived. */
+  arrivedAt?: number | null;
   /** `"shop-closed-date"` when the shop closed this date and released this
    * unpaid hold -- shown as "no deposit was taken". */
   holdReleasedReason?: "shop-closed-date" | null;
@@ -45,6 +53,10 @@ export interface BookingCardProps {
    * through Pactly -- drives the balance row's own "View payment record"
    * link. */
   balancePaymentTxHash: string | null;
+  /** The anchor's transaction id for the local-currency deposit -- the
+   * reference support needs to trace a failed or partial bank transfer.
+   * Hidden when absent. */
+  anchorTransactionId?: string | null;
   /** Story 3.6: the signed-in wallet's own session, passed through to
    * {@link BookingActions} -- both pages that render this card already
    * require sign-in to show anything, so this is always present whenever an
@@ -68,6 +80,20 @@ export interface BookingCardProps {
   declinedAt?: number | null;
   /** Provider view only: shows "Decline hold" for a live, unlocked hold. */
   canDecline?: boolean;
+  /** The client's own review of this released booking, when one exists. */
+  review?: ProviderReview;
+  /** Called once the client's review has been saved -- the caller's cue to
+   * refetch so the form gives way to the saved review. */
+  onReviewSubmitted?: (review: ProviderReview) => void;
+  /** Issue #153: true when no further reminders will be sent (cancelled/refunded) */
+  noFurtherReminder?: boolean;
+  /** Issue #152: true when client silenced reminder */
+  clientReminderSilenced?: boolean;
+  /** Issue #152: toggle client silence */
+  onToggleSilence?: () => void;
+  /** Issue #158: the shop's stored receiving address, passed through to
+   * {@link BookingActions}. */
+  receivingAddress?: string | null;
 }
 
 /** The balance row's own three-state wording (Epic 3 context: "Balance
@@ -95,6 +121,7 @@ export function BookingCard({
   subheading,
   id,
   slotStartsAt,
+  disputeDeadline,
   deposit,
   balance,
   escrowState,
@@ -102,9 +129,12 @@ export function BookingCard({
   pendingAction,
   balanceState,
   cancelDeadline,
+  serverTime,
+  arrivedAt,
   holdReleasedReason,
   contractId,
   balancePaymentTxHash,
+  anchorTransactionId,
   session,
   onActionSubmitted,
   onUnauthorized,
@@ -113,13 +143,21 @@ export function BookingCard({
   shopName,
   declinedAt,
   canDecline,
+  review,
+  onReviewSubmitted,
+  noFurtherReminder,
+  clientReminderSilenced,
+  onToggleSilence,
+  receivingAddress,
 }: BookingCardProps) {
   const declined = declinedAt != null;
+  const [oneOffEmail, setOneOffEmail] = useState("");
   const releaseMailto =
     viewer === "provider"
       ? buildReleaseMailto({
           escrowState,
           clientEmail,
+          oneOffRecipient: oneOffEmail,
           shopName: shopName ?? "",
           slotStartsAt,
           proofUrl: bookingProofUrl(id),
@@ -146,6 +184,12 @@ export function BookingCard({
         </p>
       )}
 
+      {(noFurtherReminder || declined) && (
+        <p className="booking-card__notice" role="status">
+          No further reminder will be sent.
+        </p>
+      )}
+
       <dl className="booking-card__amounts">
         <div className="booking-card__amount-row">
           <dt>Deposit</dt>
@@ -159,6 +203,14 @@ export function BookingCard({
             <TryAmount amount={balance.amount} /> · {BALANCE_STATE_LABEL[balanceState]}
           </dd>
         </div>
+        {anchorTransactionId && (
+          <div className="booking-card__amount-row">
+            <dt>Bank transfer reference</dt>
+            <dd className="tabular-nums" style={{ overflowWrap: "anywhere", userSelect: "all" }}>
+              {anchorTransactionId}
+            </dd>
+          </div>
+        )}
       </dl>
 
       {/* Review follow-up: lives here, not in `BookingActions`, which
@@ -213,9 +265,12 @@ export function BookingCard({
         balance={balance}
         balanceState={balanceState}
         slotStartsAt={slotStartsAt}
+        disputeDeadline={disputeDeadline}
+        arrivedAt={arrivedAt ?? null}
         cancelDeadline={cancelDeadline}
         serverTime={serverTime}
         session={session}
+        receivingAddress={receivingAddress}
         onActionSubmitted={onActionSubmitted}
         onUnauthorized={onUnauthorized}
       />
@@ -224,10 +279,36 @@ export function BookingCard({
         <DeclineHoldButton id={id} session={session} onDeclined={onActionSubmitted} onUnauthorized={onUnauthorized} />
       )}
 
-      {releaseMailto && (
-        <a className="button-ghost" href={releaseMailto} style={{ marginTop: "var(--space-3)", textDecoration: "none", display: "inline-flex" }}>
-          Email the client
-        </a>
+      {viewer === "client" && onToggleSilence && !noFurtherReminder && !declined && (
+        <button
+          type="button"
+          className="button-ghost"
+          onClick={onToggleSilence}
+          style={{ marginTop: "var(--space-2)", fontSize: "0.875rem" }}
+        >
+          {clientReminderSilenced ? "Resume reminder" : "Silence reminder"}
+        </button>
+      )}
+
+      {viewer === "provider" && escrowState === "released" && (
+        <div style={{ marginTop: "var(--space-3)" }}>
+          <label style={{ display: "block", fontSize: "0.875rem", marginBottom: "var(--space-1)" }}>
+            Recipient email for note:
+            <input
+              type="email"
+              placeholder={clientEmail || "Recipient email"}
+              value={oneOffEmail}
+              onChange={(e) => setOneOffEmail(e.target.value)}
+              className="input-text"
+              style={{ display: "block", marginTop: "var(--space-1)", width: "100%" }}
+            />
+          </label>
+          {releaseMailto && (
+            <a className="button-ghost" href={releaseMailto} style={{ marginTop: "var(--space-2)", textDecoration: "none", display: "inline-flex" }}>
+              Email the client
+            </a>
+          )}
+        </div>
       )}
     </article>
   );

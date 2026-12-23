@@ -5,6 +5,8 @@
  * anchor sent them; mapping to plain words is the service layer's job.
  */
 import { config } from "../config.js";
+import { anchorCacheKey, ensureAnchorCacheScope } from "../cache/anchor-scope.js";
+import { db as defaultDb, type Db } from "../db/client.js";
 import { AnchorDepositError, AnchorUnavailableError } from "./errors.js";
 import {
   anchorReasonFromResponse,
@@ -62,15 +64,27 @@ export interface Sep6Transaction {
 
 export interface Sep6Options {
   fetchImpl?: AnchorFetchLike;
+  /** Database whose cache table backs TOML/USDC/limit lookups. */
+  db?: Db;
+  /** Injectable clock returning epoch milliseconds. */
+  now?: () => number;
+  /** Bypasses cached limits/discovery for an explicit refresh. */
+  forceRefresh?: boolean;
 }
 
-async function resolveTransferServer(fetchImpl: AnchorFetchLike): Promise<{ transferServer: string; assetCode: string }> {
+export const SEP6_DEPOSIT_LIMITS_CACHE_TTL_MS = 5 * 60_000;
+export const SEP6_DEPOSIT_LIMITS_CACHE_MAX_STALE_MS = 24 * 60 * 60 * 1000;
+
+async function resolveTransferServer(
+  fetchImpl: AnchorFetchLike,
+  options: { db?: Db; now?: () => number; forceRefresh?: boolean } = {},
+): Promise<{ transferServer: string; assetCode: string }> {
   let endpoints;
   let usdc;
   try {
     [endpoints, usdc] = await Promise.all([
-      discoverAnchorSepEndpoints(config.anchorHomeDomain, fetchImpl),
-      resolveUsdcAsset({ fetchImpl }),
+      discoverAnchorSepEndpoints(config.anchorHomeDomain, fetchImpl, options),
+      resolveUsdcAsset({ fetchImpl, db: options.db, now: options.now, forceRefresh: options.forceRefresh }),
     ]);
   } catch (cause) {
     const reason = cause instanceof Error ? cause.message : String(cause);
@@ -145,29 +159,59 @@ function parseSep6Transaction(body: unknown): Sep6Transaction {
 /** Reads advertised min/max from `/sep6/info` for the anchor's USDC
  * deposit. Missing limits mean the sandbox advertises none -- the service
  * then skips the range check rather than inventing 50–3000 TRY. */
+function isValidSep6Limits(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const limits = value as Partial<Sep6Limits>;
+  if (typeof limits.assetCode !== "string" || limits.assetCode.trim() === "") return false;
+  for (const amount of [limits.minAmount, limits.maxAmount]) {
+    if (amount !== undefined) {
+      if (typeof amount !== "string" || !/^\d+(?:\.\d+)?$/.test(amount) || !(Number(amount) >= 0)) return false;
+    }
+  }
+  return true;
+}
+
 export async function fetchSep6DepositLimits(options: Sep6Options = {}): Promise<Sep6Limits> {
   const fetchImpl = options.fetchImpl ?? defaultAnchorFetch;
-  const { transferServer, assetCode } = await resolveTransferServer(fetchImpl);
-  let response: Pick<Response, "ok" | "status" | "json" | "text">;
-  try {
-    response = await fetchImpl(`${transferServer}/info`, { method: "GET" });
-  } catch (cause) {
-    const reason = cause instanceof Error ? cause.message : String(cause);
-    throw new AnchorUnavailableError(`Could not reach ${config.anchorHomeDomain}'s SEP-6 info endpoint: ${reason}`);
-  }
-  if (!response.ok) {
-    const reason = await anchorReasonFromResponse(response);
-    throw new AnchorUnavailableError(
-      `${config.anchorHomeDomain} refused SEP-6 info (HTTP ${response.status})${reason ? `: ${reason}` : ""}`,
-    );
-  }
-  const body = await tryReadJson(response);
-  const deposit =
-    typeof body === "object" && body !== null ? (body as { deposit?: Record<string, Record<string, unknown>> }).deposit : undefined;
-  const assetInfo = deposit?.[assetCode];
-  const minAmount = typeof assetInfo?.min_amount === "string" ? assetInfo.min_amount.trim() : undefined;
-  const maxAmount = typeof assetInfo?.max_amount === "string" ? assetInfo.max_amount.trim() : undefined;
-  return { minAmount: minAmount || undefined, maxAmount: maxAmount || undefined, assetCode };
+  const db = options.db ?? defaultDb;
+  const homeDomain = config.anchorHomeDomain;
+  const { store } = await ensureAnchorCacheScope(db, homeDomain);
+  const { transferServer, assetCode } = await resolveTransferServer(fetchImpl, {
+    db,
+    now: options.now,
+    forceRefresh: options.forceRefresh,
+  });
+  const result = await store.getOrFetch<Sep6Limits>({
+    key: anchorCacheKey(homeDomain, `sep6-limits:${assetCode}`),
+    freshTtlMs: SEP6_DEPOSIT_LIMITS_CACHE_TTL_MS,
+    maxStaleMs: SEP6_DEPOSIT_LIMITS_CACHE_MAX_STALE_MS,
+    now: options.now,
+    forceRefresh: options.forceRefresh,
+    validate: isValidSep6Limits,
+    fetcher: async () => {
+      let response: Pick<Response, "ok" | "status" | "json" | "text">;
+      try {
+        response = await fetchImpl(`${transferServer}/info`, { method: "GET" });
+      } catch (cause) {
+        const reason = cause instanceof Error ? cause.message : String(cause);
+        throw new AnchorUnavailableError(`Could not reach ${config.anchorHomeDomain}'s SEP-6 info endpoint: ${reason}`);
+      }
+      if (!response.ok) {
+        const reason = await anchorReasonFromResponse(response);
+        throw new AnchorUnavailableError(
+          `${config.anchorHomeDomain} refused SEP-6 info (HTTP ${response.status})${reason ? `: ${reason}` : ""}`,
+        );
+      }
+      const body = await tryReadJson(response);
+      const deposit =
+        typeof body === "object" && body !== null ? (body as { deposit?: Record<string, Record<string, unknown>> }).deposit : undefined;
+      const assetInfo = deposit?.[assetCode];
+      const minAmount = typeof assetInfo?.min_amount === "string" ? assetInfo.min_amount.trim() : undefined;
+      const maxAmount = typeof assetInfo?.max_amount === "string" ? assetInfo.max_amount.trim() : undefined;
+      return { minAmount: minAmount || undefined, maxAmount: maxAmount || undefined, assetCode };
+    },
+  });
+  return result.value;
 }
 
 export async function openSep6Deposit(
@@ -175,7 +219,7 @@ export async function openSep6Deposit(
   options: Sep6Options = {},
 ): Promise<OpenSep6DepositResult> {
   const fetchImpl = options.fetchImpl ?? defaultAnchorFetch;
-  const { transferServer, assetCode } = await resolveTransferServer(fetchImpl);
+  const { transferServer, assetCode } = await resolveTransferServer(fetchImpl, options);
   const url = new URL(`${transferServer}/deposit`);
   url.searchParams.set("asset_code", assetCode);
   url.searchParams.set("account", params.account);
@@ -231,7 +275,7 @@ export async function fetchSep6Transaction(
   options: Sep6Options = {},
 ): Promise<Sep6Transaction> {
   const fetchImpl = options.fetchImpl ?? defaultAnchorFetch;
-  const { transferServer } = await resolveTransferServer(fetchImpl);
+  const { transferServer } = await resolveTransferServer(fetchImpl, options);
   const url = new URL(`${transferServer}/transaction`);
   url.searchParams.set("id", id);
   let response: Pick<Response, "ok" | "status" | "json" | "text">;
@@ -259,7 +303,7 @@ export async function simulateSep6BankTransfer(
   options: Sep6Options = {},
 ): Promise<void> {
   const fetchImpl = options.fetchImpl ?? defaultAnchorFetch;
-  const { transferServer } = await resolveTransferServer(fetchImpl);
+  const { transferServer } = await resolveTransferServer(fetchImpl, options);
   let response: Pick<Response, "ok" | "status" | "json" | "text">;
   try {
     response = await fetchImpl(`${transferServer}/tx/${encodeURIComponent(id)}/simulate-bank-transfer`, {

@@ -10,6 +10,7 @@
  * `anchor/` already uses, so tests never reach the live anchor.
  */
 import { config } from "../config.js";
+import type { Db } from "../db/client.js";
 import { AnchorDepositError, AnchorUnavailableError } from "./errors.js";
 import {
   anchorReasonFromResponse,
@@ -49,17 +50,21 @@ export interface OpenSep6WithdrawResult {
 
 export interface Sep6WithdrawOptions {
   fetchImpl?: AnchorFetchLike;
+  db?: Db;
+  now?: () => number;
+  forceRefresh?: boolean;
 }
 
 async function resolveTransferServer(
   fetchImpl: AnchorFetchLike,
+  options: { db?: Db; now?: () => number; forceRefresh?: boolean } = {},
 ): Promise<{ transferServer: string; assetCode: string }> {
   let endpoints;
   let usdc;
   try {
     [endpoints, usdc] = await Promise.all([
-      discoverAnchorSepEndpoints(config.anchorHomeDomain, fetchImpl),
-      resolveUsdcAsset({ fetchImpl }),
+      discoverAnchorSepEndpoints(config.anchorHomeDomain, fetchImpl, options),
+      resolveUsdcAsset({ fetchImpl, db: options.db, now: options.now, forceRefresh: options.forceRefresh }),
     ]);
   } catch (cause) {
     const reason = cause instanceof Error ? cause.message : String(cause);
@@ -82,7 +87,7 @@ function readAmount(value: unknown): string | undefined {
  * service then skips the range check rather than inventing one. */
 export async function fetchSep6WithdrawLimits(options: Sep6WithdrawOptions = {}): Promise<Sep6WithdrawLimits> {
   const fetchImpl = options.fetchImpl ?? defaultAnchorFetch;
-  const { transferServer, assetCode } = await resolveTransferServer(fetchImpl);
+  const { transferServer, assetCode } = await resolveTransferServer(fetchImpl, options);
   let response: Pick<Response, "ok" | "status" | "json" | "text">;
   try {
     response = await fetchImpl(`${transferServer}/info`, { method: "GET" });
@@ -114,7 +119,7 @@ export async function openSep6Withdraw(
   options: Sep6WithdrawOptions = {},
 ): Promise<OpenSep6WithdrawResult> {
   const fetchImpl = options.fetchImpl ?? defaultAnchorFetch;
-  const { transferServer, assetCode } = await resolveTransferServer(fetchImpl);
+  const { transferServer, assetCode } = await resolveTransferServer(fetchImpl, options);
   const url = new URL(`${transferServer}/withdraw`);
   url.searchParams.set("asset_code", assetCode);
   url.searchParams.set("account", params.account);

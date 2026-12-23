@@ -13,11 +13,13 @@ import {
   submitSignedTransaction,
   withdrawDispute,
 } from "../api/hooks";
+import { isDisputeWindowOpen } from "../lib/serverDispute";
 import { isFreeCancelOpen } from "../lib/serverCancel";
 import { LOCAL_CURRENCY_UNAVAILABLE_NOTE } from "../lib/money";
-import { getSession, signXdr, type Session } from "../wallet";
+import { assertMoneyAction, getSession, signXdr, type Session } from "../wallet";
 import { signingAddressMismatch } from "../lib/walletConfirmation";
 import { WalletAddressConfirm } from "./WalletAddressConfirm";
+import { ReceivingAddress } from "./ReceivingAddress";
 import { useFormatTry } from "./TryAmount";
 import type {
   ActionResponse,
@@ -51,24 +53,30 @@ export interface BookingActionsProps {
   balance: Money;
   balanceState: BalanceState;
   /** UTC epoch seconds -- `null` for a pre-3.4 booking with no slot. Gates
-   * "Pay balance": the spec's own "Always" rule, "only before the
-   * appointment starts". */
+   * appointment-timed actions, including "Pay balance" and the dispute
+   * window. */
   slotStartsAt: number | null;
+  /** UTC epoch seconds calculated by the server; `null` when the slot time is unknown. */
+  disputeDeadline: number | null;
   /** UTC epoch seconds -- when the provider marked the client as arrived,
    * `null` until marked. */
   arrivedAt: number | null;
   /** UTC epoch seconds -- absent/null means no free-cancellation deadline
    * (no countdown; cancel stays available). */
   cancelDeadline?: number | null;
-  /** UTC epoch seconds from the booking payload. Together with
-   * `cancelDeadline`, decides whether the free-cancel action is still
-   * open -- never the browser clock alone. Resynced on each refetch. */
+  /** UTC epoch seconds from the booking payload. Drives cancellation and
+   * dispute-window display timing; never trust the browser clock alone.
+   * Resynced on each refetch. */
   serverTime?: number;
   session?: Session;
   /** Issue #44: the wallet address that opened the dispute (when one is
    * open and unresolved). Used to show "Withdraw dispute" to the opener
    * only. */
   disputeOpenedByWallet?: string | null;
+  /** Issue #158: the address stored for this booking's shop, shown (and
+   * copyable) on the booking for the client and the shop alike. Never a
+   * newly generated address -- the same one the escrow already pays. */
+  receivingAddress?: string | null;
   /** Called once an action's signed transaction has actually been relayed
    * (escrow actions), or once a balance action's own final outcome is
    * known -- the caller's own cue to refetch its list/view. May return the
@@ -118,7 +126,7 @@ function policyStatement(suggestedOutcome: "refund-client" | "pay-provider" | un
   return "Your booking policy has no automatic outcome for a plain disagreement.";
 }
 
-type ActionKind = "complete" | "approve" | "release";
+type ActionKind = "complete" | "approve" | "release" | "withdraw-dispute";
 
 type DisputeStep =
   | { kind: "idle" }
@@ -148,7 +156,8 @@ type WalletConfirm =
  * appointment complete" (provider, from `funded` only), "Approve" (client,
  * from `funded` or `completed`), "Release deposit" (provider, from
  * `approved`), and "Open a dispute" (either side, from any pre-dispute
- * state) -- each reuses 3.4's own `signXdr` + `submitSignedTransaction`
+ * state during the seven days starting at the appointment) -- each reuses
+ * 3.4's own `signXdr` + `submitSignedTransaction`
  * pair. Shared by `BookingCard.tsx` (My bookings, and the panel's card view
  * below 1024px) and `BookingsPage.tsx`'s desktop table, so the
  * sign-and-submit flow for every action lives in exactly one place. No
@@ -167,10 +176,13 @@ export function BookingActions({
   balance,
   balanceState,
   slotStartsAt,
+  disputeDeadline,
   arrivedAt,
   cancelDeadline,
   serverTime,
   session,
+  disputeOpenedByWallet,
+  receivingAddress,
   onActionSubmitted,
   onUnauthorized,
 }: BookingActionsProps) {
@@ -191,24 +203,31 @@ export function BookingActions({
 
   useEffect(() => {
     setSyncedAtMs(Date.now());
-  }, [serverTime, cancelDeadline]);
+  }, [serverTime, cancelDeadline, slotStartsAt]);
 
   useEffect(() => {
-    if (cancelDeadline == null || serverTime == null) return;
+    if (serverTime == null) return;
     const interval = setInterval(() => setTick((n) => n + 1), 1_000);
     return () => clearInterval(interval);
-  }, [cancelDeadline, serverTime]);
+  }, [serverTime]);
   /** Review follow-up (item 8): an ambiguous `PAYMENT_UNAVAILABLE` after the
    * client already signed means Pactly itself does not yet know whether the
    * payment landed -- "Pay balance" stays hidden/disabled until a refetch
    * of this booking confirms it is still `unpaid`, so the client can never
    * fire a second real payment while the first one's outcome is unknown. */
   const [verifyingBalance, setVerifyingBalance] = useState(false);
+  /** Issue #22: the note and evidence hash the disputing party attaches to
+   * the dispute before confirming it. */
+  const [disputeNote, setDisputeNote] = useState("");
+  const [disputeEvidenceHash, setDisputeEvidenceHash] = useState("");
   const [withdrawConfirm, setWithdrawConfirm] = useState(false);
   const formatTryAmount = useFormatTry();
 
   function describeFailure(error: unknown): string {
     if (error instanceof ApiError) {
+      if (error.code === "DEPOSIT_RELEASED") {
+        return "The deposit was already released, so a dispute cannot be opened.";
+      }
       if (error.code === "BOOKING_STATE" || error.code === "ACTION_PENDING") {
         return "This booking has already moved on -- refresh to see its current state.";
       }
@@ -252,7 +271,12 @@ export function BookingActions({
         await runAction("approve", () => approveAppointment(id, session), "Approved. Waiting for it to confirm.");
         break;
       case "release":
-        await runAction("release", () => releaseDeposit(id, session), "Released. Waiting for it to confirm.");
+        await runAction(
+          "release",
+          (assertionToken) => releaseDeposit(id, session, assertionToken!),
+          "Released. Waiting for it to confirm.",
+          true,
+        );
         break;
       case "dispute":
         await pickDisputeReason(walletConfirm.reason);
@@ -459,6 +483,27 @@ export function BookingActions({
     }
   }
 
+  /** "Mark arrived" (provider only) -- the shop records when the client walks
+   * in, at or after the appointment start. No signature needed. */
+  async function handleMarkArrived(): Promise<void> {
+    if (!session || busyAction) return;
+    setBusyAction("mark-arrived");
+    setNotice(undefined);
+    try {
+      await markBookingArrived(id, session);
+      setNotice({ text: "Marked arrived." });
+      onActionSubmitted?.();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+      setNotice({ text: describeFailure(error), alert: true });
+    } finally {
+      setBusyAction(undefined);
+    }
+  }
+
   async function handleWithdrawDispute(): Promise<void> {
     if (!session || busyAction) return;
     setBusyAction("withdraw-dispute");
@@ -489,7 +534,8 @@ export function BookingActions({
   const canComplete = canAct && viewer === "provider" && action === "funded";
   const canApprove = canAct && viewer === "client" && (action === "funded" || action === "completed");
   const canRelease = canAct && viewer === "provider" && action === "approved";
-  const canDispute = canAct && action !== "disputed" && action !== "released" && action !== "resolved";
+  const canOpenAction = canAct && action !== "disputed" && action !== "released" && action !== "resolved";
+  const canDispute = canOpenAction && isDisputeWindowOpen({ slotStartsAt, disputeDeadline, serverTime, syncedAtMs });
   // A missing deadline means there is no free-cancel window to gate on --
   // the cancel shortcut stays available. When both values are present,
   // openness follows the server clock (plus local elapsed since sync).
@@ -498,17 +544,18 @@ export function BookingActions({
       ? true
       : isFreeCancelOpen({ cancelDeadline, serverTime, syncedAtMs });
   const freeWindowEnded = cancelDeadline != null && serverTime != null && !freeCancelOpen;
-  const canFreeCancel = canDispute && freeCancelOpen;
+  const canFreeCancel = canOpenAction && freeCancelOpen;
   const hasBalanceToPay = balance.amount !== "0";
   const appointmentNotStarted = slotStartsAt === null || slotStartsAt > Math.floor(Date.now() / 1000);
   const canPayBalance = canAct && viewer === "client" && balanceState === "unpaid" && hasBalanceToPay && appointmentNotStarted && !verifyingBalance;
   const canMarkCash = canAct && viewer === "provider" && balanceState === "unpaid" && hasBalanceToPay;
+  const canMarkArrived = canAct && viewer === "provider" && arrivedAt === null && !appointmentNotStarted;
   // Issue #44: can withdraw dispute if the viewer is the opener and the dispute is unresolved
-  const canWithdrawDispute = Boolean(session) && 
-    escrowState !== "refunded" && 
-    escrowState !== "released" && 
-    lifecycle.action === "disputed" && 
-    disputeOpenedByWallet === session.walletAddress && 
+  const canWithdrawDispute = session != null &&
+    escrowState !== "refunded" &&
+    escrowState !== "released" &&
+    lifecycle.action === "disputed" &&
+    disputeOpenedByWallet === session.walletAddress &&
     !isPending;
   const isBusy = busyAction !== undefined;
 
@@ -568,19 +615,22 @@ export function BookingActions({
     !canApprove &&
     !canRelease &&
     !canDispute &&
+    !canFreeCancel &&
     !canPayBalance &&
     !canMarkCash &&
     !canMarkArrived &&
     !confirmingCash &&
     disputeStep.kind === "idle" &&
     !notice &&
-    !arrivedAt
+    !arrivedAt &&
+    !receivingAddress
   ) {
     return null;
   }
 
   return (
     <div className="booking-actions">
+      <ReceivingAddress address={receivingAddress} />
       {walletConfirm && (
         <WalletAddressConfirm
           address={walletConfirm.address}
@@ -598,12 +648,12 @@ export function BookingActions({
           onCancel={() => setWalletConfirm(undefined)}
         />
       )}
-      {freeWindowEnded && canDispute && disputeStep.kind === "idle" && (
+      {freeWindowEnded && canOpenAction && disputeStep.kind === "idle" && (
         <p className="booking-card__notice" aria-live="polite">
           The free-cancellation window has ended.
         </p>
       )}
-      {disputeStep.kind === "idle" && (canComplete || canApprove || canRelease || canDispute) && (
+      {disputeStep.kind === "idle" && (canComplete || canApprove || canRelease || canDispute || canFreeCancel) && (
         <div className="booking-card__actions">
           {canComplete && (
             <button
@@ -635,7 +685,7 @@ export function BookingActions({
               {busyAction === "release" ? "Confirm with your passkey…" : "Release deposit"}
             </button>
           )}
-          {canDispute && (
+          {(canDispute || canFreeCancel) && (
             <>
               {canFreeCancel && (
                 <button
@@ -651,9 +701,11 @@ export function BookingActions({
                   {busyAction === "dispute" ? "Opening…" : "Cancel booking"}
                 </button>
               )}
-              <button type="button" className="button-ghost" disabled={isBusy} aria-label="Open a dispute" onClick={() => setDisputeStep({ kind: "picking-reason" })}>
-                Open a dispute
-              </button>
+              {canDispute && (
+                <button type="button" className="button-ghost" disabled={isBusy} aria-label="Open a dispute" onClick={() => setDisputeStep({ kind: "picking-reason" })}>
+                  Open a dispute
+                </button>
+              )}
             </>
           )}
         </div>

@@ -14,7 +14,8 @@
  * `migrations.ts` is this schema's hand-written DDL (no drizzle-kit in this
  * workspace); a column added here must be added there too.
  */
-import { sqliteTable, text, integer, primaryKey, unique } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+import { sqliteTable, text, integer, index, primaryKey, unique } from "drizzle-orm/sqlite-core";
 
 /** Initial set: therapy and wellbeing, education and lessons, consulting,
  * fitness and beauty (PRD Data Model Additions). Story 5.8: admin can hide
@@ -57,6 +58,10 @@ export const providerApplications = sqliteTable("provider_applications", {
   decisionAt: integer("decision_at"),
   decisionByWallet: text("decision_by_wallet"),
   rejectionReason: text("rejection_reason"),
+  /** Admin-only working note. Never part of the applicant's view or the
+   * public profile -- the applicant-facing text is `rejectionReason`.
+   * Null when no note is set (clearing a note stores null, not ""). */
+  adminNote: text("admin_note"),
   createdAt: integer("created_at").notNull(),
 });
 
@@ -99,13 +104,40 @@ export const providerProfiles = sqliteTable("provider_profiles", {
   /** Minutes kept free after a locked booking before another slot may be
    * offered (0-120). Does not change weekly hours or move existing locks. */
   bufferMinutes: integer("buffer_minutes").notNull().default(0),
+  /** Issue #151: shop choice of reminder timing: "day-before" (default) or "same-morning". */
+  reminderTiming: text("reminder_timing", { enum: ["day-before", "same-morning"] }).notNull().default("day-before"),
+  /** JSON array of `{ id, label, required }` -- the questions a client is
+   * asked on each booking. Each booking keeps its own copy of the questions
+   * it was asked (`bookings.intake_answers`), so changing these later never
+   * rewrites an answer already stored on a booking. */
+  intakeQuestions: text("intake_questions").notNull().default("[]"),
   isApproved: integer("is_approved", { mode: "boolean" }).notNull().default(false),
+  /**
+   * Admin suspension. A suspended shop stays `isApproved` -- it was
+   * approved once -- but every marketplace read excludes it
+   * (`db/providerProfiles.ts`), `getPublicProviderProfile` treats it as
+   * not found, and `holdSlot` refuses it, so it cannot take new bookings.
+   * `suspensionReason` is the latest reason an admin gave. Existing
+   * bookings are never touched.
+   */
+  suspendedAt: integer("suspended_at"),
+  suspensionReason: text("suspension_reason"),
   /** Issue #62: the shop's own pause on *new* bookings. Independent of
    * `isApproved` -- an admin suspension still hides the shop entirely, and
    * this pause never clears one. While `true`, discovery advertises the
    * shop as not taking bookings and `holdSlot` refuses a new hold; existing
    * bookings, locks, releases and disputes are untouched. */
   bookingsPaused: integer("bookings_paused", { mode: "boolean" }).notNull().default(false),
+  /** Issue #128: notice text shown on public profile and booking page
+   * until `noticeEndDate`. Non-null means the notice is active. */
+  noticeText: text("notice_text").notNull().default(''),
+  /** Issue #128: end date (epoch seconds) after which the notice is no longer
+   * shown. Past this date the notice is cleared automatically. */
+  noticeEndDate: integer("notice_end_date"),
+  /** Issue #145: optional/intake answers stored as JSON. Each entry has
+   * `questionId`, `questionText`, `isOptional`, and `answer`. Null answer
+   * means unanswered (only allowed when `isOptional` is true). */
+  intakeAnswers: text("intake_answers").notNull().default("[]"),
   /** Increases only on the chain's `released` event (FR20); never written
    * by hand outside the event worker's own bookkeeping. */
   verifiedSessionCount: integer("verified_session_count").notNull().default(0),
@@ -114,7 +146,14 @@ export const providerProfiles = sqliteTable("provider_profiles", {
    * touches it. */
   providerCancellationCount: integer("provider_cancellation_count").notNull().default(0),
   createdAt: integer("created_at").notNull(),
-});
+}, (table) => [
+  // Issue #261: discover reads approved, unsuspended shops only -- a
+  // partial index, since `is_approved` alone has two values and a plain
+  // index on it would barely narrow anything.
+  index("idx_provider_profiles_discoverable")
+    .on(table.categoryId)
+    .where(sql`is_approved = 1 AND suspended_at IS NULL`),
+]);
 
 /**
  * Story 3.1: a concrete, bookable slot (architecture ERD:
@@ -173,7 +212,7 @@ export const providerClosedDates = sqliteTable(
  * until the event worker processes the booking's first event -- the row is
  * written before the chain call (AD-13's hold), so it exists before any
  * event about it can arrive. */
-export const ESCROW_STATES = ["locked", "released", "refunded"] as const;
+export const ESCROW_STATES = ["locked", "disputed", "released", "refunded"] as const;
 export type EscrowState = (typeof ESCROW_STATES)[number];
 
 export const BALANCE_STATES = ["unpaid", "paid_platform", "paid_cash"] as const;
@@ -227,6 +266,17 @@ export const bookings = sqliteTable("bookings", {
   /** Integer string, smallest unit (AD-7); the remainder of the session
    * price, settled off the escrow contract (Story 3.7). */
   balanceAmount: text("balance_amount").notNull().default("0"),
+  /**
+   * Issues #146-#148: the intake questions this booking was asked, each with
+   * the client's answer, as a JSON array of
+   * `{ questionId, label, required, answer }`. Copied from the shop's
+   * questions at hold time, so a later change to those questions never
+   * rewrites this booking. A question the client has not answered yet is
+   * kept with `answer: ""` -- never dropped -- so the shop still sees what
+   * was asked. Private to the client, the shop and an admin resolving a
+   * dispute: the public proof page and discovery never read this column.
+   */
+  intakeAnswers: text("intake_answers").notNull().default("[]"),
   /** UTC epoch seconds -- the same unit and value passed to `create_booking`. */
   cancelDeadline: integer("cancel_deadline").notNull(),
   /** `null` until the event worker records this booking's first event. */
@@ -245,6 +295,19 @@ export const bookings = sqliteTable("bookings", {
    * earlier deploy may already have landed and been funded.
    */
   escrowContractId: text("escrow_contract_id"),
+   /** UTC epoch seconds when the last chain read for this booking completed
+    * successfully. Failed reads never advance this timestamp. */
+   escrowReconciledAt: integer("escrow_reconciled_at"),
+   /** UTC epoch seconds of the most recent user-requested reconcile attempt,
+    * used to enforce the per-booking refresh interval across app instances. */
+   escrowReconcileAttemptedAt: integer("escrow_reconcile_attempted_at"),
+  /**
+   * Issue #7: the SEP-38 quote id that was used to generate the local-currency
+   * deposit amount. Persisted at lock time so the booking retains its reference
+   * even if the quote later ages out or the deposit fails. The first id is kept
+   * on re-lock; persists even if deposit later fails.
+   */
+  anchorQuoteId: text("anchor_quote_id"),
   /**
    * Issue #6: the in-flight first-deploy claim's own token. `lockDeposit`
    * takes this claim with one conditioned `UPDATE` *before* it calls the
@@ -401,6 +464,18 @@ export const bookings = sqliteTable("bookings", {
    * SUCCESS"). `null` for a booking whose balance is unpaid, or paid in
    * cash (which has no transaction to point at). */
   balancePaymentTxHash: text("balance_payment_tx_hash"),
+  /**
+   * Issue #149: the balance figure recorded as settled in person when this
+   * booking was cancelled (integer string, smallest unit, AD-7). `null`
+   * until a figure is recorded. The shop may correct it exactly once:
+   * the correction moves the first figure into
+   * `inPersonBalancePreviousAmount` and stamps `inPersonBalanceCorrectedAt`,
+   * so the original number is never lost and a second correction is refused.
+   */
+  inPersonBalanceAmount: text("in_person_balance_amount"),
+  inPersonBalancePreviousAmount: text("in_person_balance_previous_amount"),
+  /** UTC epoch seconds. */
+  inPersonBalanceCorrectedAt: integer("in_person_balance_corrected_at"),
 
   /**
    * Story 2.4: the SEP-6 local-currency deposit opened against this
@@ -422,10 +497,30 @@ export const bookings = sqliteTable("bookings", {
   anchorDepositAmountIn: text("anchor_deposit_amount_in"),
   /** UTC epoch seconds -- last successful poll (or open). */
   anchorDepositUpdatedAt: integer("anchor_deposit_updated_at"),
+  /** Issue #258: SEP-12 identity status/timestamp only -- never field values. */
+  kycStatus: text("kyc_status"),
+  kycStatusUpdatedAt: integer("kyc_status_updated_at"),
   /** Hash of the unsigned change-trust XDR built when the wallet had no
    * USDC trustline -- submit matches against this the same way 3.7's
    * balance payment does. */
   anchorTrustlineTxHash: text("anchor_trustline_tx_hash"),
+  /**
+   * Issue #257: the strict-receive path payment quote that converts one of
+   * the client's other assets into the missing USDC for the deposit -- the
+   * quoted source asset, intermediate path, quoted send amount, maximum send
+   * ceiling (quoted amount plus slippage), missing USDC destination amount,
+   * expiry and submission binding. All amounts are integer smallest-unit
+   * strings; `swap_quoted_path` is a JSON array of SEP asset descriptors.
+   */
+  swapSourceAsset: text("swap_source_asset"),
+  swapQuotedPath: text("swap_quoted_path"),
+  swapQuotedSendAmount: text("swap_quoted_send_amount"),
+  swapMaxSendAmount: text("swap_max_send_amount"),
+  swapMissingAmount: text("swap_missing_amount"),
+  swapQuoteExpiresAt: integer("swap_quote_expires_at"),
+  swapBuiltHash: text("swap_built_hash"),
+  swapTxHash: text("swap_tx_hash"),
+  swapCompletedAt: integer("swap_completed_at"),
   /**
    * Story 4.3/issue #2: set exactly once, in the same transaction that
    * writes `escrowState = "released"`, and only when the provider's
@@ -458,16 +553,32 @@ export const bookings = sqliteTable("bookings", {
    */
   declinedAt: integer("declined_at"),
   clientReminderShownAt: integer("client_reminder_shown_at"),
+  /** Issue #152: client choice to silence reminder on this booking. */
+  clientReminderSilenced: integer("client_reminder_silenced", { mode: "boolean" }).notNull().default(false),
   /** Issue #35: UTC epoch seconds when provider reminder was shown. Set once,
    * never cleared. When null and appointment is within 24h, reminder is
    * shown to provider. */
   providerReminderShownAt: integer("provider_reminder_shown_at"),
+  /** Issue #77: a short late note (up to 140 chars) the shop sets on a
+   * locked booking. The client sees it on the booking; it never appears on
+   * the public profile. Clearing the note removes it. */
+  lateNote: text("late_note"),
 
   /** Story 3.8: private note left by the client on this booking (up to 500 chars). Visible on the booking detail page to the shop and the client, never on the public profile or discovery. */
   note: text("note"),
 
   createdAt: integer("created_at").notNull(),
-});
+}, (table) => [
+  // Issue #261 -- every index here is mirrored in `migrations.ts`'s
+  // `INDEXES`, and `test/db-query-plans.test.ts` proves each is used.
+  index("idx_bookings_slot_id").on(table.slotId),
+  index("idx_bookings_client_wallet").on(table.clientWalletAddress, table.escrowState, table.holdExpiresAt),
+  index("idx_bookings_provider_state").on(table.providerProfileId, table.escrowState),
+  // Open escrows only: the reconcile poll and the double-sale detector.
+  index("idx_bookings_open_escrow")
+    .on(table.escrowState, table.holdExpiresAt)
+    .where(sql`escrow_contract_id IS NOT NULL AND (escrow_state IS NULL OR escrow_state NOT IN ('released', 'refunded'))`),
+]);
 
 /** At most one review per booking, and only for a booking whose deposit was
  * released -- enforced by the service that writes this table (Story 4.4),
@@ -494,7 +605,7 @@ export const reviews = sqliteTable("reviews", {
  * own plain-language state (see `services/cashOut.ts`); `anchorStatus`
  * keeps the anchor's raw value for polling and support.
  */
-export const CASH_OUT_STATES = ["awaiting_signature", "waiting", "sent", "paid_out", "failed"] as const;
+export const CASH_OUT_STATES = ["awaiting_signature", "waiting", "sent", "paid_out", "failed", "needs_information", "processing", "rejected"] as const;
 export type CashOutState = (typeof CASH_OUT_STATES)[number];
 
 export const cashOuts = sqliteTable("cash_outs", {
@@ -515,6 +626,9 @@ export const cashOuts = sqliteTable("cash_outs", {
   /** The anchor's own plain reason once it reports `error`, never a raw body. */
   reason: text("reason"),
   moreInfoUrl: text("more_info_url"),
+  /** Issue #258: SEP-12 customer status/timestamp only -- never field values. */
+  kycStatus: text("kyc_status"),
+  kycStatusUpdatedAt: integer("kyc_status_updated_at"),
   /** Hash of the unsigned payment built for this cash-out (submit binding). */
   paymentBuiltHash: text("payment_built_hash"),
   paymentTxHash: text("payment_tx_hash"),
@@ -538,7 +652,9 @@ export const usedChallengeNonces = sqliteTable("used_challenge_nonces", {
   nonce: text("nonce").primaryKey(),
   expiresAt: integer("expires_at").notNull(),
   usedAt: integer("used_at").notNull(),
-});
+}, (table) => [
+  index("idx_used_challenge_nonces_expires_at").on(table.expiresAt),
+]);
 
 /**
  * The anchor's JWT cache (Story 2.1): one row per wallet, keyed by wallet
@@ -731,6 +847,11 @@ export const passkeyCredentials = sqliteTable("passkey_credentials", {
   /** JSON-encoded array of transport hints (`["internal"]`, ...). */
   transports: text("transports").notNull().default("[]"),
   createdAt: integer("created_at").notNull(),
+  /** Count of failed passkey prompt attempts. Reset on successful sign-in. */
+  failedAttempts: integer("failed_attempts").notNull().default(0),
+  /** Epoch ms when the failure counter was last reset. Used to compute wait time. */
+  failuresResetAt: integer("failures_reset_at"),
+  walletContract: text("wallet_contract"),
 });
 
 /**
@@ -756,7 +877,7 @@ export const providerBreaks = sqliteTable(
   (table) => [unique().on(table.providerProfileId, table.weekday, table.startMinute)],
 );
 
-export const WEBAUTHN_CHALLENGE_KINDS = ["register", "login"] as const;
+export const WEBAUTHN_CHALLENGE_KINDS = ["register", "login", "assert", "wallet_login"] as const;
 export type WebauthnChallengeKind = (typeof WEBAUTHN_CHALLENGE_KINDS)[number];
 
 /** A pending passkey ceremony's challenge: issued by the `/options` step,
@@ -772,7 +893,11 @@ export const webauthnChallenges = sqliteTable("webauthn_challenges", {
   userId: text("user_id"),
   displayName: text("display_name"),
   expiresAt: integer("expires_at").notNull(),
-});
+  walletContract: text("wallet_contract"),
+  credentialId: text("credential_id"),
+}, (table) => [
+  index("idx_webauthn_challenges_expires_at").on(table.expiresAt),
+]);
 
 export const ADMIN_DECISION_ACTIONS = ["approve-application", "reject-application", "resolve-dispute"] as const;
 export type AdminDecisionAction = (typeof ADMIN_DECISION_ACTIONS)[number];
@@ -789,7 +914,9 @@ export const adminDecisionAudit = sqliteTable("admin_decision_audit", {
   reason: text("reason"),
   /** UTC epoch milliseconds. */
   decidedAt: integer("decided_at").notNull(),
-});
+}, (table) => [
+  index("idx_admin_decision_audit_decided_at").on(sql`decided_at DESC`, sql`id DESC`),
+]);
 
 export const escrowDisputeOpenings = sqliteTable("escrow_dispute_openings", {
   bookingId: text("booking_id").primaryKey(),
@@ -842,6 +969,8 @@ export const savedShops = sqliteTable(
   },
   (table) => [unique().on(table.clientWalletAddress, table.providerProfileId)],
 );
+
+/**
  * Shop reports: a signed-in client can report a shop listing to admins.
  * One report per client per shop per day. Does not change the shop's status.
  */
@@ -877,7 +1006,114 @@ export const waitlistEntries = sqliteTable(
     /** UTC epoch seconds. */
     createdAt: integer("created_at").notNull(),
   },
-  (table) => [unique().on(table.providerProfileId, table.clientWalletAddress, table.date)],
+  (table) => [
+    unique().on(table.providerProfileId, table.clientWalletAddress, table.date),
+    index("idx_waitlist_entries_provider_date").on(table.providerProfileId, table.date),
+    index("idx_waitlist_entries_client").on(table.clientWalletAddress),
+  ],
 );
 
 export type WaitlistEntryRow = typeof waitlistEntries.$inferSelect;
+
+/**
+ * Issue #7: every escrow contract id a deploy ever returned for a booking,
+ * including one a later retry replaced. `bookings.escrow_contract_id` can
+ * only ever hold the current one, so a deploy that was replaced left a real
+ * contract -- possibly holding money -- that nothing in the app still links
+ * to; this table is what makes those visible to the client and to support.
+ *
+ * Write-only alongside that persisted id (never a replacement for it): every
+ * settlement call still reads `bookings.escrow_contract_id`, so a replaced
+ * id can never be used to move money by accident. Duplicate (booking,
+ * contract) pairs -- a retried lock that re-persisted the same deploy -- are
+ * recorded once.
+ */
+export const escrowContractDeployments = sqliteTable(
+  "escrow_contract_deployments",
+  {
+    bookingId: text("booking_id").notNull(),
+    /** The Trustless Work escrow's own identity (a Soroban `C...`) exactly
+     * as `deploy` returned it. */
+    contractId: text("contract_id").notNull(),
+    /** UTC epoch seconds -- when this contract id was persisted for the
+     * booking, the same clock `bookings.deploy_submitted_at` uses. */
+    deployedAt: integer("deployed_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.bookingId, table.contractId] })],
+);
+
+export type EscrowContractDeploymentRow = typeof escrowContractDeployments.$inferSelect;
+
+/**
+ * Issue #31: one row per party (client or provider) per booking-level event
+ * (lock, release, dispute, resolve). Every such action appends an event for
+ * each party to the booking, so both sides have an in-app list of what
+ * happened on a booking they are part of, newest first, linking to the
+ * booking. A row is scoped to one wallet -- one party never sees the other
+ * party's events for a booking they are not in (rows are keyed by
+ * `(booking_id, wallet_address)` plus the event's own order, so a party
+ * only ever reads rows for their own wallet on bookings they belong to).
+ */
+export const escrowEvents = sqliteTable("escrow_events", {
+  id: text("id").primaryKey(),
+  bookingId: text("booking_id")
+    .notNull()
+    .references(() => bookings.id),
+  /** Which party this event row is visible to -- the client's wallet or the
+   * provider's wallet on this booking. */
+  walletAddress: text("wallet_address").notNull(),
+  /** `lock` | `release` | `dispute` | `resolve`. */
+  type: text("type", { enum: ["lock", "release", "dispute", "resolve"] }).notNull(),
+  /** UTC epoch seconds -- the event's own wall-clock when it was recorded. */
+  createdAt: integer("created_at").notNull(),
+}, (table) => [
+  index("idx_escrow_events_booking_wallet").on(table.bookingId, table.walletAddress),
+]);
+
+/**
+ * Issue #259: persisted stale-while-revalidate cache for anchor discovery
+ * documents, prices and limits. Values are JSON text, timestamps are epoch
+ * milliseconds; `failed_at` records the last failed refresh without
+ * discarding the previous usable value.
+ */
+export const cacheEntries = sqliteTable("cache_entries", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+  fetchedAt: integer("fetched_at").notNull(),
+  freshTtlMs: integer("fresh_ttl_ms").notNull(),
+  maxStaleMs: integer("max_stale_ms").notNull(),
+  failedAt: integer("failed_at"),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+/**
+ * Issue #264: one row per background job (`src/jobs/registry.ts`). The
+ * lease columns make sure only one instance runs a job at a time; the
+ * shared `nextRunAt` makes a job run once per interval across every
+ * instance, not once per instance; the rest is the job's history, shown
+ * by `GET /admin/jobs`. All times are epoch milliseconds.
+ */
+export const jobs = sqliteTable("jobs", {
+  name: text("name").primaryKey(),
+  /** The instance running the job right now, or null when free. */
+  leaseOwner: text("lease_owner"),
+  leaseExpiresAt: integer("lease_expires_at"),
+  /** The earliest time any instance may start the job again. */
+  nextRunAt: integer("next_run_at"),
+  lastStartedAt: integer("last_started_at"),
+  lastFinishedAt: integer("last_finished_at"),
+  lastSucceededAt: integer("last_succeeded_at"),
+  lastDurationMs: integer("last_duration_ms"),
+  lastError: text("last_error"),
+  lastErrorAt: integer("last_error_at"),
+  /** Failures since the last success; drives the backoff. */
+  consecutiveFailures: integer("consecutive_failures").notNull().default(0),
+  runCount: integer("run_count").notNull().default(0),
+});
+
+export const walletLoginFailures = sqliteTable("wallet_login_failures", {
+  bucket: text("bucket").primaryKey(),
+  count: integer("count").notNull(),
+  blockedUntil: integer("blocked_until").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+});

@@ -158,3 +158,39 @@ export class UsdcTrustlineMissingError extends Error {
     this.walletAddress = walletAddress;
   }
 }
+
+/** Issue #258: validation refused a SEP-12 customer field submission before
+ * anything was sent to the anchor. Maps to `400 INVALID_KYC_FIELDS` with
+ * per-field issues; submitted values are never echoed back. */
+export class Sep12ValidationError extends Error {
+  readonly issues: Array<{ field: string; message: string }>;
+  readonly field?: string;
+  constructor(issues: Array<{ field: string; message: string }> | string, field?: string) {
+    const normalized = typeof issues === "string" ? [{ field: field ?? "fields", message: issues }] : issues;
+    super(normalized[0]?.message ?? "Check the information you entered.");
+    this.name = "Sep12ValidationError";
+    this.issues = normalized;
+    this.field = normalized[0]?.field;
+  }
+}
+
+/** Issue #258: a binary SEP-12 upload exceeded the size limit. Maps to
+ * `413 KYC_FILE_TOO_LARGE`. */
+export class Sep12FieldTooLargeError extends Error {
+  readonly field: string;
+  readonly maxBytes: number;
+  constructor(field: string, maxBytes: number) {
+    super(`That file is too large. Choose a file smaller than ${Math.floor(maxBytes / (1024 * 1024))} MB.`);
+    this.name = "Sep12FieldTooLargeError";
+    this.field = field;
+    this.maxBytes = maxBytes;
+  }
+}
+
+/** Issue #258: no SEP-12 customer record exists yet for this wallet. */
+export class Sep12CustomerNotFoundError extends Error {
+  constructor(message = "No identity record exists for this wallet yet.") {
+    super(message);
+    this.name = "Sep12CustomerNotFoundError";
+  }
+}

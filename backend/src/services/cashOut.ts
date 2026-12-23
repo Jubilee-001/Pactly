@@ -13,9 +13,21 @@
 import { Horizon, TransactionBuilder } from "@stellar/stellar-sdk";
 
 import { config } from "../config.js";
-import { AmountOutOfRangeError, AnchorQuoteUnavailableError } from "../anchor/errors.js";
+import {
+  AmountOutOfRangeError,
+  AnchorQuoteUnavailableError,
+  Sep12CustomerNotFoundError,
+} from "../anchor/errors.js";
 import type { AnchorFetchLike } from "../anchor/http.js";
-import { ensureSep12Approved } from "../anchor/sep12.js";
+import {
+  ensureSep12Customer,
+  getSep12Customer,
+  submitSep12CustomerFields,
+  type Sep12CustomerInfo,
+  type Sep12FieldMetadata,
+  type Sep12FieldValue,
+  type Sep12ProvidedField,
+} from "../anchor/sep12.js";
 import { fetchIndicativePrice } from "../anchor/sep38.js";
 import { AnchorAuthRequiredError } from "../anchor/errors.js";
 import { fetchSep6WithdrawLimits, openSep6Withdraw } from "../anchor/sep6-withdraw.js";
@@ -75,7 +87,10 @@ export type CashOutStatusLabel =
   | "Waiting for your transfer"
   | "Sent"
   | "Paid out"
-  | "Not sent";
+  | "Not sent"
+  | "More information needed"
+  | "Checking your details"
+  | "Details not accepted";
 
 const STATUS_LABELS: Record<CashOutState, CashOutStatusLabel> = {
   awaiting_signature: "Waiting for your transfer",
@@ -83,7 +98,64 @@ const STATUS_LABELS: Record<CashOutState, CashOutStatusLabel> = {
   sent: "Sent",
   paid_out: "Paid out",
   failed: "Not sent",
+  needs_information: "More information needed",
+  processing: "Checking your details",
+  rejected: "Details not accepted",
 };
+
+export type CashOutKycStatus = "accepted" | "processing" | "needs_information" | "rejected";
+
+export interface CashOutKycInfo {
+  status: CashOutKycStatus;
+  fields: Sep12FieldMetadata[];
+  providedFields: Sep12ProvidedField[];
+  message?: string;
+  updatedAt?: number;
+}
+
+function mapKycStatus(info: Sep12CustomerInfo): CashOutKycStatus {
+  if (info.fields.length > 0 && (info.status === "NEEDS_INFO" || info.status === "ACCEPTED")) {
+    return "needs_information";
+  }
+  switch (info.status) {
+    case "ACCEPTED":
+      return "accepted";
+    case "PROCESSING":
+      return "processing";
+    case "REJECTED":
+      return "rejected";
+    case "NEEDS_INFO":
+    default:
+      return "needs_information";
+  }
+}
+
+function toKycInfo(info: Sep12CustomerInfo, updatedAt: number): CashOutKycInfo {
+  return {
+    status: mapKycStatus(info),
+    fields: info.fields,
+    providedFields: info.providedFields,
+    ...(info.message ? { message: info.message } : {}),
+    updatedAt,
+  };
+}
+
+function statusForKycStatus(status: CashOutKycStatus): CashOutState {
+  switch (status) {
+    case "needs_information":
+      return "needs_information";
+    case "processing":
+      return "processing";
+    case "rejected":
+      return "rejected";
+    default:
+      return "waiting";
+  }
+}
+
+function hasPendingKyc(row: CashOutRow): boolean {
+  return row.anchorTransactionId.startsWith("kyc-pending-");
+}
 
 export interface CashOutLimitsView {
   min?: string;
@@ -113,6 +185,10 @@ export interface CashOutView {
   createdAt: number;
   sentAt?: number;
   reason?: string;
+  /** Issue #258: outstanding identity fields / status when KYC is not yet accepted. */
+  kyc?: CashOutKycInfo;
+  /** Issue #258: unsigned payment returned when a pending cash-out resumes after approval. */
+  unsignedXdr?: string;
   /** Anchor unreachable on the last poll: show the last known status. */
   stale?: boolean;
 }
@@ -173,19 +249,38 @@ function authDeps(deps: CashOutDeps): GetOrRefreshAnchorJwtDeps {
   };
 }
 
-function toView(row: CashOutRow, extras: { stale?: boolean } = {}): CashOutView {
+function toView(
+  row: CashOutRow,
+  extras: { stale?: boolean; kyc?: CashOutKycInfo; unsignedXdr?: string } = {},
+): CashOutView {
   const status = row.status as CashOutState;
+  const kyc =
+    extras.kyc ??
+    (row.kycStatus && ["accepted", "processing", "needs_information", "rejected"].includes(row.kycStatus)
+      ? {
+          status: row.kycStatus as CashOutKycStatus,
+          fields: [],
+          providedFields: [],
+          ...(row.kycStatusUpdatedAt ? { updatedAt: row.kycStatusUpdatedAt } : {}),
+        }
+      : undefined);
   return {
     id: row.id,
     status,
-    statusLabel: STATUS_LABELS[status] ?? "Waiting for your transfer",
+    statusLabel: STATUS_LABELS[status],
     amount: { amount: row.amount, asset: "USDC" },
     fiat: { amount: row.fiatAmount, currency: row.fiatCurrency },
     anchorTransactionId: row.anchorTransactionId,
     moreInfoUrl: row.moreInfoUrl ?? undefined,
     createdAt: row.createdAt,
     sentAt: row.sentAt ?? undefined,
-    reason: row.reason ?? undefined,
+    reason:
+      row.reason ??
+      (kyc?.status === "rejected"
+        ? kyc.message ?? "Your details weren't accepted. Check them and try again."
+        : undefined),
+    ...(kyc ? { kyc } : {}),
+    ...(extras.unsignedXdr ? { unsignedXdr: extras.unsignedXdr } : {}),
     stale: extras.stale,
   };
 }
@@ -215,11 +310,11 @@ function mapAnchorStatus(row: CashOutRow, anchorStatus: string): CashOutState {
   }
 }
 
-async function limitsView(fetchImpl: AnchorFetchLike | undefined): Promise<CashOutLimitsView | undefined> {
+async function limitsView(db: Db, fetchImpl: AnchorFetchLike | undefined, now?: () => number): Promise<CashOutLimitsView | undefined> {
   try {
     const [limits, quote] = await Promise.all([
-      fetchSep6WithdrawLimits({ fetchImpl }),
-      fetchIndicativePrice({ amount: "10000000" }, { fetchImpl }),
+      fetchSep6WithdrawLimits({ fetchImpl, db, now }),
+      fetchIndicativePrice({ amount: "10000000" }, { fetchImpl, db, now }),
     ]);
     if (!limits.minAmount && !limits.maxAmount) {
       return undefined;
@@ -232,20 +327,184 @@ async function limitsView(fetchImpl: AnchorFetchLike | undefined): Promise<CashO
   }
 }
 
+function sep12Options(deps: CashOutDeps, db: Db) {
+  return { fetchImpl: deps.fetchImpl, db, now: deps.now };
+}
+
+async function persistCashOutKyc(
+  db: Db,
+  row: CashOutRow | undefined,
+  info: Sep12CustomerInfo,
+  nowSeconds: number,
+): Promise<CashOutKycInfo> {
+  const kyc = toKycInfo(info, nowSeconds);
+  if (row && hasPendingKyc(row)) {
+    await updateCashOut(db, row.id, {
+      kycStatus: kyc.status,
+      kycStatusUpdatedAt: nowSeconds,
+      status: statusForKycStatus(kyc.status),
+      anchorStatus: `kyc_${kyc.status}`,
+      reason: kyc.status === "rejected" ? kyc.message ?? "Your details weren't accepted." : null,
+      updatedAt: nowSeconds,
+    });
+  } else if (row) {
+    await updateCashOut(db, row.id, {
+      kycStatus: kyc.status,
+      kycStatusUpdatedAt: nowSeconds,
+      updatedAt: nowSeconds,
+    });
+  }
+  return kyc;
+}
+
+/** Builds the withdrawal + unsigned payment for a cash-out that was waiting
+ * on identity approval, then stores its anchor id and payment hash. */
+async function resumePendingCashOut(
+  db: Db,
+  row: CashOutRow,
+  token: string,
+  deps: CashOutDeps,
+  nowSeconds: number,
+  kyc: CashOutKycInfo,
+): Promise<{ row: CashOutRow; unsignedXdr: string }> {
+  const opened = await openSep6Withdraw(
+    {
+      token,
+      account: row.providerWalletAddress,
+      amount: smallestUnitToStellarAmount(row.amount),
+      type: "bank_account",
+    },
+    { fetchImpl: deps.fetchImpl, db, now: deps.now },
+  );
+  const usdc = await resolveUsdcAsset({ fetchImpl: deps.fetchImpl, db, now: deps.now });
+  const built = await buildBalancePaymentTransaction(
+    {
+      sourceAddress: row.providerWalletAddress,
+      destinationAddress: opened.accountId,
+      assetCode: usdc.code,
+      assetIssuer: usdc.issuer,
+      amount: row.amount,
+      memo: opened.memo ? { type: opened.memoType === "text" ? "text" : "id", value: opened.memo } : undefined,
+    },
+    deps.buildPayment ?? {},
+  );
+  await updateCashOut(db, row.id, {
+    anchorTransactionId: opened.id,
+    treasuryAccount: opened.accountId,
+    memo: opened.memo,
+    memoType: opened.memoType,
+    anchorStatus: opened.status,
+    status: "awaiting_signature",
+    moreInfoUrl: opened.moreInfoUrl,
+    paymentBuiltHash: built.txHash,
+    kycStatus: "accepted",
+    kycStatusUpdatedAt: nowSeconds,
+    reason: null,
+    updatedAt: nowSeconds,
+  });
+  const fresh = (await getCashOutById(db, row.id)) ?? row;
+  return { row: fresh, unsignedXdr: built.unsignedXdr };
+}
+
+export interface CashOutKycResult extends CashOutKycInfo {
+  cashOutId?: string;
+  unsignedXdr?: string;
+  cashOut?: CashOutView;
+}
+
+/** GET the provider's current SEP-12 status and outstanding fields. If a
+ * pending cash-out exists and the anchor accepted the provider, it resumes
+ * automatically and includes the unsigned payment. */
+export async function getCashOutKyc(
+  db: Db,
+  walletAddress: string,
+  id?: string,
+  deps: CashOutDeps = {},
+): Promise<CashOutKycResult> {
+  await requireProvider(db, walletAddress);
+  const nowSeconds = Math.floor((deps.now?.() ?? Date.now()) / 1000);
+  const row = id
+    ? await getCashOutForProvider(db, id, walletAddress)
+    : (await listCashOutsForProvider(db, walletAddress)).find((candidate) => hasPendingKyc(candidate));
+  if (id && !row) throw new CashOutNotFoundError();
+  const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
+  let info: Sep12CustomerInfo;
+  try {
+    info = await getSep12Customer({ token, account: walletAddress }, sep12Options(deps, db));
+  } catch (error) {
+    if (!(error instanceof Sep12CustomerNotFoundError)) throw error;
+    info = await ensureSep12Customer({ token, account: walletAddress }, sep12Options(deps, db));
+  }
+  const kyc = await persistCashOutKyc(db, row && hasPendingKyc(row) ? row : undefined, info, nowSeconds);
+  if (row && hasPendingKyc(row) && kyc.status === "accepted") {
+    const resumed = await resumePendingCashOut(db, row, token, deps, nowSeconds, kyc);
+    return {
+      ...kyc,
+      cashOutId: row.id,
+      unsignedXdr: resumed.unsignedXdr,
+      cashOut: toView(resumed.row, { kyc, unsignedXdr: resumed.unsignedXdr }),
+    };
+  }
+  const fresh = row ? await getCashOutById(db, row.id) : undefined;
+  return {
+    ...kyc,
+    ...(row ? { cashOutId: row.id } : {}),
+    ...(fresh ? { cashOut: toView(fresh, { kyc }) } : {}),
+  };
+}
+
+/** Validates and submits SEP-12 fields for the provider, stores only status
+ * and timestamp, and resumes a pending cash-out once accepted. */
+export async function submitCashOutKyc(
+  db: Db,
+  walletAddress: string,
+  fields: Record<string, Sep12FieldValue>,
+  id?: string,
+  deps: CashOutDeps = {},
+): Promise<CashOutKycResult> {
+  await requireProvider(db, walletAddress);
+  const nowSeconds = Math.floor((deps.now?.() ?? Date.now()) / 1000);
+  const row = id
+    ? await getCashOutForProvider(db, id, walletAddress)
+    : (await listCashOutsForProvider(db, walletAddress)).find((candidate) => hasPendingKyc(candidate));
+  if (id && !row) throw new CashOutNotFoundError();
+  const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
+  const info = await submitSep12CustomerFields(
+    { token, account: walletAddress, fields },
+    sep12Options(deps, db),
+  );
+  const kyc = await persistCashOutKyc(db, row, info, nowSeconds);
+  if (row && hasPendingKyc(row) && kyc.status === "accepted") {
+    const resumed = await resumePendingCashOut(db, row, token, deps, nowSeconds, kyc);
+    return {
+      ...kyc,
+      cashOutId: row.id,
+      unsignedXdr: resumed.unsignedXdr,
+      cashOut: toView(resumed.row, { kyc, unsignedXdr: resumed.unsignedXdr }),
+    };
+  }
+  const fresh = row ? await getCashOutById(db, row.id) : undefined;
+  return {
+    ...kyc,
+    ...(row ? { cashOutId: row.id } : {}),
+    ...(fresh ? { cashOut: toView(fresh, { kyc }) } : {}),
+  };
+}
+
 export async function getCashOutBalance(
   db: Db,
   walletAddress: string,
   deps: CashOutDeps = {},
 ): Promise<CashOutBalanceView> {
   await requireProvider(db, walletAddress);
-  const usdc = await resolveUsdcAsset({ fetchImpl: deps.fetchImpl });
+  const usdc = await resolveUsdcAsset({ fetchImpl: deps.fetchImpl, db, now: deps.now });
   const readBalance = deps.readBalance ?? defaultReadBalance;
   const { balance, hasTrustline } = await readBalance(walletAddress, usdc.code, usdc.issuer);
   return {
     balance,
     asset: usdc.code,
     hasTrustline,
-    limits: await limitsView(deps.fetchImpl),
+    limits: await limitsView(db, deps.fetchImpl, deps.now),
   };
 }
 
@@ -272,12 +531,25 @@ export interface StartCashOutResult {
   unsignedXdr: string;
 }
 
+export interface StartCashOutPendingResult {
+  cashOutId: string;
+  unsignedXdr?: undefined;
+  status: CashOutState;
+  statusLabel: CashOutStatusLabel;
+  kyc: CashOutKycInfo;
+  fields: Sep12FieldMetadata[];
+  needsInformation: boolean;
+  cashOut?: CashOutView;
+}
+
+export type StartCashOutResultOrPending = StartCashOutResult | StartCashOutPendingResult;
+
 export async function startCashOut(
   db: Db,
   walletAddress: string,
   amount: string,
   deps: CashOutDeps = {},
-): Promise<StartCashOutResult> {
+): Promise<StartCashOutResultOrPending> {
   await requireProvider(db, walletAddress);
   if (!/^\d+$/.test(amount)) {
     throw new InvalidCashOutAmountError("Enter the amount as a whole number of USDC.");
@@ -291,8 +563,8 @@ export async function startCashOut(
   const nowMs = deps.now?.() ?? Date.now();
   const nowSeconds = Math.floor(nowMs / 1000);
 
-  const quote = await fetchIndicativePrice({ amount }, { fetchImpl: deps.fetchImpl });
-  const limits = await fetchSep6WithdrawLimits({ fetchImpl: deps.fetchImpl });
+  const quote = await fetchIndicativePrice({ amount }, { fetchImpl: deps.fetchImpl, db, now: deps.now });
+  const limits = await fetchSep6WithdrawLimits({ fetchImpl: deps.fetchImpl, db, now: deps.now });
   const fiatMinor = fiatToMinor(quote.fiat.amount);
   const minMinor = limits.minAmount ? fiatToMinor(limits.minAmount) : undefined;
   const maxMinor = limits.maxAmount ? fiatToMinor(limits.maxAmount) : undefined;
@@ -303,14 +575,50 @@ export async function startCashOut(
     throw new AmountOutOfRangeError(limits.minAmount ?? "0", limits.maxAmount ?? "—", quote.fiat.currency);
   }
 
-  const usdc = await resolveUsdcAsset({ fetchImpl: deps.fetchImpl });
+  const usdc = await resolveUsdcAsset({ fetchImpl: deps.fetchImpl, db, now: deps.now });
   const readBalance = deps.readBalance ?? defaultReadBalance;
   const wallet = await readBalance(walletAddress, usdc.code, usdc.issuer);
   if (!wallet.hasTrustline || BigInt(wallet.balance) < amountUnits) {
     throw new InsufficientBalanceError();
   }
 
-  await ensureSep12Approved({ token, account: walletAddress }, { fetchImpl: deps.fetchImpl });
+  const info = await ensureSep12Customer({ token, account: walletAddress }, sep12Options(deps, db));
+  const kyc = toKycInfo(info, nowSeconds);
+  if (kyc.status !== "accepted") {
+    const id = crypto.randomUUID();
+    const status = statusForKycStatus(kyc.status);
+    const reason = kyc.status === "rejected" ? kyc.message ?? "Your details weren't accepted." : null;
+    await insertCashOut(db, {
+      id,
+      providerWalletAddress: walletAddress,
+      anchorTransactionId: `kyc-pending-${id}`,
+      treasuryAccount: "",
+      memo: "",
+      memoType: "id",
+      amount,
+      fiatAmount: quote.fiat.amount,
+      fiatCurrency: quote.fiat.currency,
+      anchorStatus: `kyc_${kyc.status}`,
+      status,
+      reason,
+      moreInfoUrl: null,
+      paymentBuiltHash: null,
+      kycStatus: kyc.status,
+      kycStatusUpdatedAt: nowSeconds,
+      createdAt: nowSeconds,
+      updatedAt: nowSeconds,
+    });
+    const row = await getCashOutById(db, id);
+    return {
+      cashOutId: id,
+      status,
+      statusLabel: STATUS_LABELS[status],
+      kyc,
+      fields: kyc.fields,
+      needsInformation: kyc.status === "needs_information",
+      ...(row ? { cashOut: toView(row, { kyc }) } : {}),
+    };
+  }
   const opened = await openSep6Withdraw(
     {
       token,
@@ -318,7 +626,7 @@ export async function startCashOut(
       amount: smallestUnitToStellarAmount(amount),
       type: "bank_account",
     },
-    { fetchImpl: deps.fetchImpl },
+    { fetchImpl: deps.fetchImpl, db, now: deps.now },
   );
 
   const built = await buildBalancePaymentTransaction(
@@ -348,6 +656,8 @@ export async function startCashOut(
     status: "awaiting_signature",
     moreInfoUrl: opened.moreInfoUrl,
     paymentBuiltHash: built.txHash,
+    kycStatus: "accepted",
+    kycStatusUpdatedAt: nowSeconds,
     createdAt: nowSeconds,
     updatedAt: nowSeconds,
   });
@@ -412,6 +722,23 @@ export async function pollCashOut(
   }
 
   const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
+  if (hasPendingKyc(row)) {
+    const nowSeconds = Math.floor((deps.now?.() ?? Date.now()) / 1000);
+    try {
+      const info = await getSep12Customer({ token, account: walletAddress }, sep12Options(deps, db));
+      const kyc = toKycInfo(info, nowSeconds);
+      if (kyc.status === "accepted") {
+        const resumed = await resumePendingCashOut(db, row, token, deps, nowSeconds, kyc);
+        return toView(resumed.row, { kyc, unsignedXdr: resumed.unsignedXdr });
+      }
+      await persistCashOutKyc(db, row, info, nowSeconds);
+      const fresh = await getCashOutById(db, row.id);
+      return toView(fresh ?? row, { kyc });
+    } catch (error) {
+      if (error instanceof AnchorAuthRequiredError) throw error;
+      return toView(row, { stale: true });
+    }
+  }
   try {
     const tx = await fetchSep6Transaction(row.anchorTransactionId, token, { fetchImpl: deps.fetchImpl });
     const status = mapAnchorStatus(row, tx.status);

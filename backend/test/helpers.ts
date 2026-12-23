@@ -9,9 +9,11 @@
 import { randomBytes, randomUUID } from "node:crypto";
 
 import { openDatabase, closeDatabase, type OpenDatabaseResult } from "../src/db/client.js";
-import { categories, type BalanceState } from "../src/db/schema.js";
+
+export type { OpenDatabaseResult };
+import { availabilitySlots, categories, type BalanceState } from "../src/db/schema.js";
 import { insertProviderProfile } from "../src/db/providerProfiles.js";
-import { insertBooking } from "../src/db/bookings.js";
+import { insertBooking, setAnchorDeposit } from "../src/db/bookings.js";
 import type { ChainEvent, EventName } from "../src/chain/events.js";
 import type { UsdcTrustlineDeps } from "../src/anchor/trustline.js";
 import type { UsdcAsset } from "../src/anchor/usdc.js";
@@ -65,6 +67,8 @@ export interface SeedProviderProfileOptions {
   priceAmount?: string;
   depositRateBps?: number;
   cancellationWindowHours?: number;
+  minimumNoticeMinutes?: number;
+  bufferMinutes?: number;
   /** Defaults to `false`, matching the real default -- a profile this
    * story creates is unapproved until Story 4.1/4.2 decides otherwise
    * (PRD Story 4.1 AC4: an unapproved profile must never appear in a
@@ -91,6 +95,8 @@ export async function seedProviderProfile(
     priceAmount: options.priceAmount ?? "10000000",
     depositRateBps: options.depositRateBps ?? 2000,
     cancellationWindowHours: options.cancellationWindowHours ?? 24,
+    minimumNoticeMinutes: options.minimumNoticeMinutes ?? 0,
+    bufferMinutes: options.bufferMinutes ?? 0,
     isApproved: options.isApproved ?? false,
     createdAt: Date.now(),
   });
@@ -113,6 +119,11 @@ export interface SeedBookingOptions {
   balanceAmount?: string;
   balanceState?: BalanceState;
   cancelDeadline?: number;
+  slotStartsAt?: number;
+  /** The anchor transfer recorded for the booking: an amount in smallest
+   * units, `"none"` for no transfer at all, or omitted for one that covers
+   * the deposit exactly. */
+  anchorDeposit?: string;
 }
 
 /** 32 lowercase hex characters -- the same shape `chain/client.ts`'s
@@ -127,18 +138,38 @@ export function randomBookingId(): string {
  * booking id. */
 export async function seedBooking(result: OpenDatabaseResult, options: SeedBookingOptions = {}): Promise<string> {
   const bookingId = options.bookingId ?? randomBookingId();
+  const depositAmount = options.depositAmount ?? "1000000";
   const providerProfileId = options.providerProfileId ?? (await seedProviderProfile(result));
+  const slotId = options.slotStartsAt === undefined ? undefined : randomUUID();
+  if (slotId && options.slotStartsAt !== undefined) {
+    await result.db.insert(availabilitySlots).values({
+      id: slotId,
+      providerProfileId,
+      startsAt: options.slotStartsAt,
+      withdrawnAt: null,
+      createdAt: Date.now(),
+    });
+  }
   await insertBooking(result.db, {
     id: bookingId,
     providerProfileId,
     clientWalletAddress: options.clientWalletAddress ?? `GCLIENT${bookingId.toUpperCase().slice(0, 20)}`,
     tokenAddress: options.tokenAddress ?? `CTOKEN${bookingId.toUpperCase().slice(0, 20)}`,
-    depositAmount: options.depositAmount ?? "1000000",
+    depositAmount,
     balanceAmount: options.balanceAmount,
     cancelDeadline: options.cancelDeadline ?? Math.floor(Date.now() / 1000) + 3600,
+    ...(slotId ? { slotId } : {}),
     balanceState: options.balanceState,
     createdAt: Date.now(),
   });
+  if (options.anchorDeposit !== "none") {
+    await setAnchorDeposit(result.db, bookingId, {
+      id: `anchor-${bookingId}`,
+      status: "completed",
+      amountIn: options.anchorDeposit ?? depositAmount,
+      updatedAt: Math.floor(Date.now() / 1000),
+    });
+  }
   return bookingId;
 }
 

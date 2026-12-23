@@ -20,7 +20,14 @@ import { createApp } from "../src/app.js";
 import { issueMoneyAssertionToken } from "../src/auth/assertion.js";
 import { issuePactlyJwt } from "../src/auth/challenge.js";
 import { replaceFutureSlots } from "../src/db/availabilitySlots.js";
-import { getBookingById, insertBooking, updateEscrowContractId, updateEscrowState } from "../src/db/bookings.js";
+import {
+  getBookingById,
+  insertBooking,
+  setAnchorDeposit,
+  recordEscrowReconciledAtSync,
+  updateEscrowContractId,
+  updateEscrowState,
+} from "../src/db/bookings.js";
 import { insertProviderProfile } from "../src/db/providerProfiles.js";
 import { availabilitySlots, categories } from "../src/db/schema.js";
 import { holdSlot, TooManyHoldsError } from "../src/services/booking.js";
@@ -29,6 +36,7 @@ import type { EscrowAdapter } from "../src/escrow/interface.js";
 import {
   closeDatabase,
   openTestDatabase,
+  seedBooking,
   seedProviderProfile,
   USDC_CHECK_UNAVAILABLE_WALLET_DEPS,
   USDC_MISSING_WALLET_DEPS,
@@ -67,6 +75,22 @@ issuer="${USDC_ISSUER}"
 async function primeUsdcAssetCache(): Promise<void> {
   resetUsdcAssetCacheForTests();
   await resolveUsdcAsset({ fetchImpl: async () => ({ ok: true, status: 200, text: async () => FAKE_STELLAR_TOML }) });
+}
+
+/** Issue #48: `lockDeposit` refuses a booking with no credited anchor
+ * transfer. These route tests are about the escrow/wallet gates *after* that
+ * check, so credit a matching transfer before exercising the lock path. */
+async function creditAnchorDeposit(
+  result: ReturnType<typeof openTestDatabase>,
+  bookingId: string,
+): Promise<void> {
+  const booking = await getBookingById(result.db, bookingId);
+  await setAnchorDeposit(result.db, bookingId, {
+    id: `anchor-${bookingId}`,
+    status: "completed",
+    amountIn: booking?.depositAmount ?? "1000000",
+    updatedAt: Math.floor(Date.now() / 1000),
+  });
 }
 
 test("POST /bookings/hold returns 201 with amounts derived from the provider, never from the caller, and the real (primed, never live) USDC tokenAddress", async () => {
@@ -236,11 +260,97 @@ test("GET /bookings/:id returns the owner's own booking view", async () => {
       escrowState: string | null;
       cancelDeadline: number;
       serverTime: number;
+      lastReconciledAt: number | null;
     };
     assert.equal(body.id, hold.bookingId);
     assert.equal(body.escrowState, null);
     assert.equal(typeof body.cancelDeadline, "number");
     assert.ok(body.serverTime >= before && body.serverTime <= after);
+    assert.equal(body.lastReconciledAt, null);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("manual reconcile failure preserves the stale timestamp and escrow state, then rate-limits retries", async () => {
+  const result = openTestDatabase();
+  try {
+    const clientWalletAddress = "GCLIENTRECONCILE";
+    const providerProfileId = await seedProviderProfile(result);
+    const bookingId = await seedBooking(result, { providerProfileId, clientWalletAddress });
+    const contractId = "CCONTRACTRECONCILE";
+    const staleTimestamp = Math.floor(Date.now() / 1000) - 600;
+    await updateEscrowContractId(result.db, bookingId, contractId);
+    await updateEscrowState(result.db, bookingId, "locked");
+    recordEscrowReconciledAtSync(result.db, bookingId, contractId, staleTimestamp);
+
+    let chainCalls = 0;
+    const app = createApp(result.db, {
+      reconcilerListEscrows: async () => {
+        chainCalls += 1;
+        throw new Error("chain unavailable");
+      },
+    });
+    const headers = await authHeader(clientWalletAddress);
+    const initial = await app.request(`/bookings/${bookingId}`, { headers });
+    assert.equal(initial.status, 200);
+    const initialView = (await initial.json()) as { escrowState: string | null; lastReconciledAt: number | null };
+    assert.equal(initialView.escrowState, "locked");
+    assert.equal(initialView.lastReconciledAt, staleTimestamp);
+
+    const failedRefresh = await app.request(`/bookings/${bookingId}/reconcile`, { method: "POST", headers });
+    assert.equal(failedRefresh.status, 503);
+    const failedBody = (await failedRefresh.json()) as { code: string; message: string };
+    assert.equal(failedBody.code, "ESCROW_UNAVAILABLE");
+    assert.match(failedBody.message, /last known booking status is unchanged/i);
+    assert.equal(chainCalls, 1);
+
+    const repeatedRefresh = await app.request(`/bookings/${bookingId}/reconcile`, { method: "POST", headers });
+    assert.equal(repeatedRefresh.status, 429);
+    assert.equal(chainCalls, 1);
+
+    const booking = await getBookingById(result.db, bookingId);
+    assert.equal(booking?.escrowState, "locked");
+    assert.equal(booking?.escrowReconciledAt, staleTimestamp);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("manual reconcile updates the successful timestamp and does not call the chain without a contract", async () => {
+  const result = openTestDatabase();
+  try {
+    const clientWalletAddress = "GCLIENTRECONCILESUCCESS";
+    const providerProfileId = await seedProviderProfile(result);
+    const bookingId = await seedBooking(result, { providerProfileId, clientWalletAddress });
+    const contractId = "CCONTRACTRECONCILESUCCESS";
+    const staleTimestamp = Math.floor(Date.now() / 1000) - 600;
+    await updateEscrowContractId(result.db, bookingId, contractId);
+    await updateEscrowState(result.db, bookingId, "locked");
+    recordEscrowReconciledAtSync(result.db, bookingId, contractId, staleTimestamp);
+
+    let chainCalls = 0;
+    const app = createApp(result.db, {
+      reconcilerListEscrows: async () => {
+        chainCalls += 1;
+        return { data: [], hasMore: false, nextCursor: null };
+      },
+    });
+    const headers = await authHeader(clientWalletAddress);
+    const success = await app.request(`/bookings/${bookingId}/reconcile`, { method: "POST", headers });
+    assert.equal(success.status, 200);
+    const view = (await success.json()) as { escrowState: string | null; lastReconciledAt: number };
+    assert.equal(view.escrowState, "locked");
+    assert.ok(view.lastReconciledAt > staleTimestamp);
+    assert.equal(chainCalls, 1);
+
+    const noContractBookingId = await seedBooking(result, { providerProfileId, clientWalletAddress: "GCLIENTNOCONTRACT" });
+    const noContract = await app.request(`/bookings/${noContractBookingId}/reconcile`, {
+      method: "POST",
+      headers: await authHeader("GCLIENTNOCONTRACT"),
+    });
+    assert.equal(noContract.status, 409);
+    assert.equal(chainCalls, 1);
   } finally {
     closeDatabase(result);
   }
@@ -297,6 +407,7 @@ test("POST /bookings/:id/lock gives 503 ESCROW_UNAVAILABLE when the owner calls 
     await replaceFutureSlots(result.db, providerProfileId, [slotStartsAt]);
     const clientWalletAddress = "GOWNERWALLET4";
     const hold = await holdSlot(result.db, { providerProfileId, clientWalletAddress, slotStartsAt }, FAKE_USDC_DEPS);
+    await creditAnchorDeposit(result, hold.bookingId);
 
     const app = createApp(result.db, { usdcTrustlineDeps: USDC_READY_WALLET_DEPS });
     const headers = { ...(await authHeader(clientWalletAddress)), "content-type": "application/json" };
@@ -478,6 +589,7 @@ test("POST /bookings/:id/lock gives 502 ESCROW_REJECTED when the injected adapte
     await replaceFutureSlots(result.db, providerProfileId, [slotStartsAt]);
     const clientWalletAddress = "GOWNERWALLETREJECT0";
     const hold = await holdSlot(result.db, { providerProfileId, clientWalletAddress, slotStartsAt }, FAKE_USDC_DEPS);
+    await creditAnchorDeposit(result, hold.bookingId);
 
     const { EscrowApiError } = await import("../src/escrow/trustless-work/errors.js");
     const adapter = fakeEscrowAdapter({
@@ -502,7 +614,9 @@ async function holdForWalletReadinessTest(result: ReturnType<typeof openTestData
   const providerProfileId = await seedProviderProfile(result, { isApproved: true });
   const slotStartsAt = Math.floor(Date.now() / 1000) + 3600;
   await replaceFutureSlots(result.db, providerProfileId, [slotStartsAt]);
-  return holdSlot(result.db, { providerProfileId, clientWalletAddress, slotStartsAt }, FAKE_USDC_DEPS);
+  const hold = await holdSlot(result.db, { providerProfileId, clientWalletAddress, slotStartsAt }, FAKE_USDC_DEPS);
+  await creditAnchorDeposit(result, hold.bookingId);
+  return hold;
 }
 
 test("POST /bookings/:id/lock gives 409 WALLET_CANNOT_HOLD_DEPOSIT, and deploys nothing, when the client's wallet cannot hold the deposit (issue #4)", async () => {
@@ -583,6 +697,7 @@ test("POST /bookings/:id/lock with an injected adapter that accepts the deploy r
     await replaceFutureSlots(result.db, providerProfileId, [slotStartsAt]);
     const clientWalletAddress = "GOWNERWALLETACCEPT0";
     const hold = await holdSlot(result.db, { providerProfileId, clientWalletAddress, slotStartsAt }, FAKE_USDC_DEPS);
+    await creditAnchorDeposit(result, hold.bookingId);
 
     let deployCalls = 0;
     const adapter = fakeEscrowAdapter({
