@@ -5,14 +5,14 @@
  */
 export type AnchorFetchLike = (
   url: string,
-  init?: { method?: string; headers?: Record<string, string>; body?: string },
+  init?: { method?: string; headers?: Record<string, string>; body?: string | FormData },
 ) => Promise<Pick<Response, "ok" | "status" | "json" | "text">>;
 
 const REQUEST_TIMEOUT_MS = 10_000;
 
 export function defaultAnchorFetch(
   url: string,
-  init?: { method?: string; headers?: Record<string, string>; body?: string },
+  init?: { method?: string; headers?: Record<string, string>; body?: string | FormData },
 ): Promise<Pick<Response, "ok" | "status" | "json" | "text">> {
   return fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
 }

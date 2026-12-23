@@ -13,18 +13,6 @@ import {
   QuoteStaleError,
 } from "../anchor/errors.js";
 import { type AnchorFetchLike } from "../anchor/http.js";
-
-/** Compares two anchor amounts as 2-decimal money: `"1250.0"` and
- * `"1250.00"` are the same price, `"1250.01"` is not. The anchor is free to
- * trim trailing zeros, so a plain string compare would refuse a perfectly
- * unchanged price. */
-function toTwoDecimalPlaces(amount: string): string {
-  const parsed = Number(amount);
-  if (!Number.isFinite(parsed)) {
-    return amount.trim();
-  }
-  return parsed.toFixed(2);
-}
 import {
   fetchSep6DepositLimits,
   fetchSep6Transaction,
@@ -34,7 +22,15 @@ import {
   type BankDetails,
   type Sep6Transaction,
 } from "../anchor/sep6-deposit.js";
-import { ensureSep12Approved } from "../anchor/sep12.js";
+import {
+  ensureSep12Customer,
+  getSep12Customer,
+  submitSep12CustomerFields,
+  type Sep12CustomerInfo,
+  type Sep12FieldMetadata,
+  type Sep12FieldValue,
+  type Sep12ProvidedField,
+} from "../anchor/sep12.js";
 import {
   DEFAULT_QUOTE_MAX_AGE_SECONDS,
   fetchIndicativePrice,
@@ -43,11 +39,11 @@ import {
 } from "../anchor/sep38.js";
 import { accountHasUsdcTrustline } from "../anchor/trustline.js";
 import { resolveUsdcAsset } from "../anchor/usdc.js";
-import { accountHasUsdcTrustline } from "../anchor/trustline.js";
 import {
   extendHoldExpiresAt,
   setAnchorDeposit,
   setAnchorTrustlineTxHash,
+  setBookingKycStatus,
   type BookingRow,
 } from "../db/bookings.js";
 import type { Db } from "../db/client.js";
@@ -71,7 +67,6 @@ import {
   XdrMismatchError,
   getBookingForClient,
 } from "./booking.js";
-import { accountHasUsdcTrustline } from "../anchor/trustline.js";
 
 export { BookingEscrowStateError, BookingHoldExpiredError, BookingNotFoundError, XdrMismatchError } from "./booking.js";
 
@@ -96,7 +91,25 @@ function requireHoldNotExpired(booking: BookingRow, now: number): void {
   }
 }
 
-export type LocalDepositUiStatus = "waiting" | "paying" | "received" | "failed" | "needs_trustline";
+export type LocalDepositUiStatus =
+  | "waiting"
+  | "paying"
+  | "received"
+  | "failed"
+  | "needs_trustline"
+  | "needs_information"
+  | "processing"
+  | "rejected";
+
+export type LocalDepositKycStatus = "accepted" | "processing" | "needs_information" | "rejected";
+
+export interface LocalDepositKycInfo {
+  status: LocalDepositKycStatus;
+  fields: Sep12FieldMetadata[];
+  providedFields: Sep12ProvidedField[];
+  message?: string;
+  updatedAt?: number;
+}
 
 const STATUS_WORDS: Record<LocalDepositUiStatus, string> = {
   waiting: "Waiting for your transfer",
@@ -104,7 +117,50 @@ const STATUS_WORDS: Record<LocalDepositUiStatus, string> = {
   received: "Money received",
   failed: "The transfer did not go through",
   needs_trustline: "Getting your wallet ready",
+  needs_information: "We need a bit more information",
+  processing: "Your details are being checked",
+  rejected: "Your details weren't accepted",
 };
+
+function mapKycStatus(info: Sep12CustomerInfo): LocalDepositKycStatus {
+  // Post-approval new fields put the customer back into information collection.
+  if (info.fields.length > 0 && (info.status === "NEEDS_INFO" || info.status === "ACCEPTED")) {
+    return "needs_information";
+  }
+  switch (info.status) {
+    case "ACCEPTED":
+      return "accepted";
+    case "PROCESSING":
+      return "processing";
+    case "REJECTED":
+      return "rejected";
+    case "NEEDS_INFO":
+    default:
+      return "needs_information";
+  }
+}
+
+function sep12Options(deps: LocalDepositDeps, db: Db) {
+  return { fetchImpl: deps.fetchImpl, db, now: deps.now };
+}
+
+async function persistKycInfo(
+  db: Db,
+  bookingId: string,
+  info: Sep12CustomerInfo,
+  nowMs: number,
+): Promise<LocalDepositKycInfo> {
+  const status = mapKycStatus(info);
+  const updatedAt = Math.floor(nowMs / 1000);
+  await setBookingKycStatus(db, bookingId, status, updatedAt);
+  return {
+    status,
+    fields: info.fields,
+    providedFields: info.providedFields,
+    ...(info.message ? { message: info.message } : {}),
+    updatedAt,
+  };
+}
 
 function mapSep6Status(status: string): LocalDepositUiStatus {
   switch (status) {
@@ -192,6 +248,7 @@ export interface LocalDepositDeps extends GetOrRefreshAnchorJwtDeps {
  * fails the deposit stays blocked, rather than falling back to the
  * client-supplied figure. */
 async function confirmedQuoteAmount(
+  db: Db,
   booking: BookingRow,
   quote: ConfirmedQuote,
   nowSeconds: number,
@@ -220,7 +277,7 @@ async function confirmedQuoteAmount(
   try {
     serverQuote = await fetchIndicativePrice(
       { amount: booking.depositAmount },
-      { fetchImpl: deps.fetchImpl, now: deps.now, forceRefresh: true },
+      { fetchImpl: deps.fetchImpl, now: deps.now, forceRefresh: true, db },
     );
   } catch (error) {
     if (error instanceof AnchorQuoteUnavailableError || error instanceof AnchorQuoteUnsupportedError) {
@@ -270,11 +327,34 @@ export interface LocalDepositView {
   sandbox: boolean;
   stale?: boolean;
   reason?: string;
+  /** Issue #258: outstanding identity fields / status when KYC is not yet accepted. */
+  kyc?: LocalDepositKycInfo;
 }
 
-function toView(booking: BookingRow, extras: { stale?: boolean; reason?: string } = {}): LocalDepositView {
+function storedKycInfo(booking: BookingRow): LocalDepositKycInfo | undefined {
+  if (!booking.kycStatus) return undefined;
+  const status = booking.kycStatus as LocalDepositKycStatus;
+  if (status !== "accepted" && status !== "processing" && status !== "needs_information" && status !== "rejected") {
+    return undefined;
+  }
+  return {
+    status,
+    fields: [],
+    providedFields: [],
+    ...(booking.kycStatusUpdatedAt ? { updatedAt: booking.kycStatusUpdatedAt } : {}),
+  };
+}
+
+function toView(
+  booking: BookingRow,
+  extras: { stale?: boolean; reason?: string; kyc?: LocalDepositKycInfo } = {},
+): LocalDepositView {
   const raw = booking.anchorDepositStatus ?? "pending_user_transfer_start";
-  const status = mapSep6Status(raw);
+  let status = mapSep6Status(raw);
+  const kyc = extras.kyc ?? storedKycInfo(booking);
+  if (!booking.anchorDepositId && kyc && kyc.status !== "accepted") {
+    status = kyc.status;
+  }
   return {
     status,
     statusLabel: STATUS_WORDS[status],
@@ -284,7 +364,14 @@ function toView(booking: BookingRow, extras: { stale?: boolean; reason?: string 
     holdExpiresAt: booking.holdExpiresAt,
     sandbox: isSandboxAnchor(),
     stale: extras.stale,
-    reason: extras.reason ?? (status === "failed" ? "The transfer did not go through. You can try again or pay with your wallet." : undefined),
+    reason:
+      extras.reason ??
+      (status === "failed"
+        ? "The transfer did not go through. You can try again or pay with your wallet."
+        : status === "rejected"
+          ? kyc?.message ?? "Your details weren't accepted. Check them and try again."
+          : undefined),
+    ...(kyc ? { kyc } : {}),
   };
 }
 
@@ -322,11 +409,12 @@ export type OpenLocalDepositResult =
   | ({ needsTrustline?: false } & LocalDepositView);
 
 async function enforceLimits(
+  db: Db,
   depositAmount: string,
   fetchImpl: AnchorFetchLike | undefined,
   now?: () => number,
 ): Promise<void> {
-  const limits = await fetchSep6DepositLimits({ fetchImpl });
+  const limits = await fetchSep6DepositLimits({ fetchImpl, db, now });
   if (!limits.minAmount && !limits.maxAmount) {
     return;
   }
@@ -334,7 +422,7 @@ async function enforceLimits(
   let currency: string;
   let decimals: number;
   try {
-    const quote = await fetchIndicativePrice({ amount: depositAmount }, { fetchImpl, now });
+    const quote = await fetchIndicativePrice({ amount: depositAmount }, { fetchImpl, now, db });
     fiatAmount = quote.fiat.amount;
     currency = quote.fiat.currency;
     decimals = quote.fiat.decimals;
@@ -382,15 +470,23 @@ async function openAgainstAnchor(
   walletAddress: string,
   deps: LocalDepositDeps,
   confirmedTryAmount?: string,
+  preverified?: { token: string; info: Sep12CustomerInfo },
 ): Promise<LocalDepositView> {
   const nowMs = deps.now?.() ?? Date.now();
-  const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
-  await ensureSep12Approved({ token, account: walletAddress }, { fetchImpl: deps.fetchImpl });
-  const quote = await fetchIndicativePrice({ amount: booking.depositAmount }, { fetchImpl: deps.fetchImpl });
+  const token = preverified?.token ?? (await requireFreshAnchorJwt(db, walletAddress, authDeps(deps)));
+  const info =
+    preverified?.info ??
+    (await ensureSep12Customer({ token, account: walletAddress }, sep12Options(deps, db)));
+  const kyc = await persistKycInfo(db, booking.id, info, nowMs);
+  if (kyc.status !== "accepted") {
+    const fresh = await getBookingForClient(db, booking.id, walletAddress);
+    return toView(fresh, { kyc });
+  }
+  const quote = await fetchIndicativePrice({ amount: booking.depositAmount }, { fetchImpl: deps.fetchImpl, db, now: deps.now });
   const localAmount = toConfiguredDecimalPlaces(quote.fiat.amount, quote.fiat.decimals);
   const opened = await openSep6Deposit(
     { token, account: walletAddress, amount: localAmount, memo: booking.id.slice(0, 28) },
-    { fetchImpl: deps.fetchImpl },
+    { fetchImpl: deps.fetchImpl, db, now: deps.now },
   );
   await persistOpened(db, booking.id, opened, nowMs);
   await extendHoldExpiresAt(db, booking.id, Math.floor(nowMs / 1000) + HOLD_DURATION_SECONDS);
@@ -432,10 +528,17 @@ async function startAnchorDeposit(
   deps: LocalDepositDeps,
   nowSeconds: number,
 ): Promise<OpenLocalDepositResult> {
-  await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
-  await enforceLimits(booking.depositAmount, deps.fetchImpl, deps.now);
+  const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
+  await enforceLimits(db, booking.depositAmount, deps.fetchImpl, deps.now);
+  const nowMs = deps.now?.() ?? Date.now();
+  const info = await ensureSep12Customer({ token, account: walletAddress }, sep12Options(deps, db));
+  const kyc = await persistKycInfo(db, booking.id, info, nowMs);
+  if (kyc.status !== "accepted") {
+    const fresh = await getBookingForClient(db, booking.id, walletAddress);
+    return toView(fresh, { kyc });
+  }
 
-  const usdc = await resolveUsdcAsset({ fetchImpl: deps.fetchImpl });
+  const usdc = await resolveUsdcAsset({ fetchImpl: deps.fetchImpl, db, now: deps.now });
   const hasTrustline = deps.hasTrustline ?? accountHasUsdcTrustline;
   const ready = await hasTrustline(walletAddress, usdc.code, usdc.issuer);
   if (!ready) {
@@ -451,9 +554,53 @@ async function startAnchorDeposit(
   // stale, for another amount or without a fiat figure -> the deposit is
   // blocked, never submitted at a price the client did not confirm.
   const confirmedTryAmount = deps.confirmedQuote
-    ? await confirmedQuoteAmount(booking, deps.confirmedQuote, nowSeconds, deps)
+    ? await confirmedQuoteAmount(db, booking, deps.confirmedQuote, nowSeconds, deps)
     : undefined;
-  return openAgainstAnchor(db, booking, walletAddress, deps, confirmedTryAmount);
+  return openAgainstAnchor(db, booking, walletAddress, deps, confirmedTryAmount, { token, info });
+}
+
+/** Issue #258: fetches the anchor's current SEP-12 status and outstanding
+ * fields for this booking's client. */
+export async function getLocalDepositKyc(
+  db: Db,
+  bookingId: string,
+  walletAddress: string,
+  deps: LocalDepositDeps = {},
+): Promise<LocalDepositKycInfo> {
+  const nowMs = deps.now?.() ?? Date.now();
+  const nowSeconds = Math.floor(nowMs / 1000);
+  await loadOwnedHold(db, bookingId, walletAddress, nowSeconds);
+  const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
+  const info = await ensureSep12Customer({ token, account: walletAddress }, sep12Options(deps, db));
+  return persistKycInfo(db, bookingId, info, nowMs);
+}
+
+/** Issue #258: validates and submits SEP-12 fields, persists only status and
+ * timestamp, and automatically resumes opening the deposit once accepted. */
+export async function submitLocalDepositKyc(
+  db: Db,
+  bookingId: string,
+  walletAddress: string,
+  fields: Record<string, Sep12FieldValue>,
+  deps: LocalDepositDeps = {},
+): Promise<LocalDepositView> {
+  const nowMs = deps.now?.() ?? Date.now();
+  const nowSeconds = Math.floor(nowMs / 1000);
+  const booking = await loadOwnedHold(db, bookingId, walletAddress, nowSeconds);
+  if (booking.escrowState !== null) {
+    throw new BookingEscrowStateError("This booking's deposit is already locked.");
+  }
+  const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
+  const info = await submitSep12CustomerFields(
+    { token, account: walletAddress, fields },
+    sep12Options(deps, db),
+  );
+  const kyc = await persistKycInfo(db, bookingId, info, nowMs);
+  if (kyc.status !== "accepted") {
+    const fresh = await getBookingForClient(db, bookingId, walletAddress);
+    return toView(fresh, { kyc });
+  }
+  return openAgainstAnchor(db, booking, walletAddress, deps, undefined, { token, info });
 }
 
 /** Story #19: retry a failed anchor deposit without starting a new hold.
@@ -504,7 +651,7 @@ export async function submitLocalDepositTrustline(
   }
   await submitBalancePaymentTransaction(signedXdr, deps.submitTrustline ?? {});
   const confirmedTryAmount = deps.confirmedQuote
-    ? await confirmedQuoteAmount(booking, deps.confirmedQuote, nowSeconds, deps)
+    ? await confirmedQuoteAmount(db, booking, deps.confirmedQuote, nowSeconds, deps)
     : undefined;
   return openAgainstAnchor(db, booking, walletAddress, deps, confirmedTryAmount);
 }
@@ -519,11 +666,26 @@ export async function pollLocalDeposit(
   const nowSeconds = Math.floor(nowMs / 1000);
   const booking = await loadOwnedHold(db, bookingId, walletAddress, nowSeconds);
   if (!booking.anchorDepositId) {
-    throw new BookingEscrowStateError("No local-currency transfer is in progress for this booking.");
+    if (!booking.kycStatus) {
+      throw new BookingEscrowStateError("No local-currency transfer is in progress for this booking.");
+    }
+    try {
+      const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
+      const info = await getSep12Customer({ token, account: walletAddress }, sep12Options(deps, db));
+      const kyc = await persistKycInfo(db, bookingId, info, nowMs);
+      if (kyc.status === "accepted") {
+        return openAgainstAnchor(db, booking, walletAddress, deps, undefined, { token, info });
+      }
+      const fresh = await getBookingForClient(db, bookingId, walletAddress);
+      return toView(fresh, { kyc });
+    } catch (error) {
+      if (error instanceof BookingHoldExpiredError) throw error;
+      return toView(booking, { stale: true });
+    }
   }
   try {
     const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
-    const tx: Sep6Transaction = await fetchSep6Transaction(booking.anchorDepositId, token, { fetchImpl: deps.fetchImpl });
+    const tx: Sep6Transaction = await fetchSep6Transaction(booking.anchorDepositId, token, { fetchImpl: deps.fetchImpl, db, now: deps.now });
     const ui = mapSep6Status(tx.status);
     await setAnchorDeposit(db, bookingId, {
       id: tx.id,
@@ -560,8 +722,8 @@ export async function simulateLocalDeposit(
     throw new BookingEscrowStateError("No local-currency transfer is in progress for this booking.");
   }
   const rawAmount = booking.anchorDepositAmountIn ?? smallestUnitToStellarAmount(booking.depositAmount);
-  const quote = await fetchIndicativePrice({ amount: booking.depositAmount }, { fetchImpl: deps.fetchImpl });
+  const quote = await fetchIndicativePrice({ amount: booking.depositAmount }, { fetchImpl: deps.fetchImpl, db, now: deps.now });
   const amount = toConfiguredDecimalPlaces(rawAmount, quote.fiat.decimals);
-  await simulateSep6BankTransfer(booking.anchorDepositId, amount, { fetchImpl: deps.fetchImpl });
+  await simulateSep6BankTransfer(booking.anchorDepositId, amount, { fetchImpl: deps.fetchImpl, db, now: deps.now });
   return pollLocalDeposit(db, bookingId, walletAddress, deps);
 }

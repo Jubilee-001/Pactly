@@ -40,9 +40,6 @@ test("Issue #153: do not remind anyone about a booking that was cancelled", asyn
       { providerProfileId, clientWalletAddress: clientWallet, slotStartsAt, clientEmail: "client@example.com" },
       { now: NOW, resolveUsdcAsset: FAKE_USDC_DEPS.resolveUsdcAsset },
     );
-    // Lock deposit
-    updateEscrowStateSync(result.db, hold.bookingId, "locked");
-
     // Decline / cancel hold
     await declineBookingHold(result.db, hold.bookingId, NOW + 10);
 

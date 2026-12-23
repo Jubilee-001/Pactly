@@ -79,6 +79,8 @@ export interface ProviderProfile {
   slots: number[];
   /** Issue #65: present on the owner's own profile only. */
   breaks?: ProviderBreak[];
+  noticeText?: string | null;
+  noticeEndDate?: number | null;
   /** Issue #3: verified reviews, newest first. */
   reviews: ProviderReview[];
 }
@@ -299,6 +301,8 @@ export interface BookingView {
    * through Pactly (`null` for unpaid or paid-in-cash) -- drives the
    * balance row's own Stellar Expert link. */
   balancePaymentTxHash: string | null;
+  /** Issue #257: the stored strict-receive deposit swap quote, if one was built. */
+  swapQuote: BookingSwapQuote | null;
   /** Issue #146: this booking's intake questions and the client's answers. */
   intakeAnswers: IntakeAnswer[];
   /** The anchor's transaction id for the local-currency deposit, `null`
@@ -546,6 +550,57 @@ export interface BalancePaymentSubmitResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #257: strict-receive path-payment swaps to cover a deposit shortfall.
+// ---------------------------------------------------------------------------
+
+export interface SwapAssetRef {
+  type?: string;
+  code?: string;
+  issuer?: string;
+}
+
+export interface SwapOption {
+  sourceAsset: SwapAssetRef;
+  asset?: SwapAssetRef;
+  neededAmount: string;
+  sourceAmount?: string;
+  availableAmount: string;
+  path: SwapAssetRef[];
+  destinationAsset: { code: string; issuer: string };
+  destinationAmount: string;
+}
+
+export interface BookingSwapOptions {
+  missingAmount: string;
+  destinationAsset: { code: string; issuer: string };
+  options: SwapOption[];
+}
+
+export interface BuildSwapPaymentResponse {
+  unsignedXdr: string;
+  txHash: string;
+  missingAmount: string;
+  destinationAsset: { code: string; issuer: string };
+  sourceAsset: SwapAssetRef;
+  path: SwapAssetRef[];
+  quotedSendAmount: string;
+  maxSendAmount: string;
+  expiresAt: number;
+  slippageBps: number;
+}
+
+export interface BookingSwapQuote {
+  sourceAsset: string;
+  path: SwapAssetRef[];
+  quotedSendAmount: string;
+  maxSendAmount: string;
+  missingAmount: string;
+  expiresAt: number;
+  txHash: string | null;
+  completedAt: number | null;
+}
+
+// ---------------------------------------------------------------------------
 // Story 2.2: the anchor's SEP-38 indicative price. Mirrors
 // `backend/src/anchor/sep38.ts`'s `IndicativePrice` exactly.
 // ---------------------------------------------------------------------------
@@ -595,7 +650,43 @@ export interface BankDetails {
   extraMessage?: string;
 }
 
-export type LocalDepositStatus = "waiting" | "paying" | "received" | "failed" | "needs_trustline";
+export type LocalDepositStatus =
+  | "waiting"
+  | "paying"
+  | "received"
+  | "failed"
+  | "needs_trustline"
+  | "needs_information"
+  | "processing"
+  | "rejected";
+
+export type Sep12KycStatus = "accepted" | "processing" | "needs_information" | "rejected";
+
+export interface Sep12FieldMetadata {
+  key: string;
+  name: string;
+  type: string;
+  description?: string;
+  choices?: string[];
+  optional?: boolean;
+}
+
+export interface Sep12ProvidedField {
+  key: string;
+  name: string;
+  type?: string;
+  status?: string;
+  message?: string;
+  description?: string;
+}
+
+export interface Sep12KycInfo {
+  status: Sep12KycStatus;
+  fields: Sep12FieldMetadata[];
+  providedFields: Sep12ProvidedField[];
+  message?: string;
+  updatedAt?: number;
+}
 
 export interface LocalDepositView {
   status: LocalDepositStatus;
@@ -607,6 +698,8 @@ export interface LocalDepositView {
   sandbox: boolean;
   stale?: boolean;
   reason?: string;
+  /** Issue #258: outstanding identity fields / status when KYC is not yet accepted. */
+  kyc?: Sep12KycInfo;
 }
 
 export type OpenLocalDepositResponse = { needsTrustline: true; unsignedXdr: string } | (LocalDepositView & { needsTrustline?: false });
@@ -636,7 +729,15 @@ export interface CashOutBalance {
   limits?: CashOutLimits;
 }
 
-export type CashOutStatus = "awaiting_signature" | "waiting" | "sent" | "paid_out" | "failed";
+export type CashOutStatus =
+  | "awaiting_signature"
+  | "waiting"
+  | "sent"
+  | "paid_out"
+  | "failed"
+  | "needs_information"
+  | "processing"
+  | "rejected";
 
 export interface CashOutView {
   id: string;
@@ -650,6 +751,9 @@ export interface CashOutView {
   createdAt: number;
   sentAt?: number;
   reason?: string;
+  /** Issue #258: outstanding identity fields / status when KYC is not yet accepted. */
+  kyc?: Sep12KycInfo;
+  unsignedXdr?: string;
   stale?: boolean;
 }
 
@@ -660,6 +764,25 @@ export interface CashOutsResponse {
 export interface StartCashOutResponse {
   cashOutId: string;
   unsignedXdr: string;
+}
+
+export interface StartCashOutPendingResponse {
+  cashOutId: string;
+  unsignedXdr?: undefined;
+  status: CashOutStatus;
+  statusLabel: string;
+  kyc: Sep12KycInfo;
+  fields: Sep12FieldMetadata[];
+  needsInformation: boolean;
+  cashOut?: CashOutView;
+}
+
+export type StartCashOutResult = StartCashOutResponse | StartCashOutPendingResponse;
+
+export interface CashOutKycResponse extends Sep12KycInfo {
+  cashOutId?: string;
+  unsignedXdr?: string;
+  cashOut?: CashOutView;
 }
 
 // ---------------------------------------------------------------------------
@@ -908,13 +1031,4 @@ export interface ProviderProfileEditInput {
   languages: string[];
   sessionLengthMinutes: number;
   location: string;
-}
-
-/** A verified review on a public profile (issue #3). */
-export interface ProviderReview {
-  id: string;
-  bookingId: string;
-  rating: number;
-  comment: string | null;
-  createdAt: number;
 }

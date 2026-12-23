@@ -12,6 +12,8 @@
  */
 import { parse } from "smol-toml";
 
+import { anchorCacheKey, ensureAnchorCacheScope } from "../cache/anchor-scope.js";
+import { db as defaultDb, type Db } from "../db/client.js";
 import { AnchorDiscoveryError } from "./errors.js";
 
 const STELLAR_TOML_PATH = "/.well-known/stellar.toml";
@@ -139,12 +141,59 @@ export function parseSepEndpoints(tomlBody: string, homeDomain: string): AnchorS
   };
 }
 
-/** Fetches and parses `homeDomain`'s `stellar.toml` in one call -- the
- * entry point `../services/auth.ts` uses. */
+export const TOML_DISCOVERY_CACHE_TTL_MS = 5 * 60_000;
+export const TOML_DISCOVERY_CACHE_MAX_STALE_MS = 24 * 60 * 60 * 1000;
+
+export interface DiscoverAnchorSepEndpointsOptions {
+  /** Database whose cache table backs the discovered endpoints. */
+  db?: Db;
+  /** Injectable clock returning epoch milliseconds. */
+  now?: () => number;
+  /** Bypasses (and, on success, refreshes) the cached endpoints. */
+  forceRefresh?: boolean;
+}
+
+function isValidAnchorSepEndpoints(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const endpoints = value as Partial<AnchorSepEndpoints>;
+  return (
+    typeof endpoints.webAuthEndpoint === "string" &&
+    endpoints.webAuthEndpoint.trim() !== "" &&
+    typeof endpoints.signingKey === "string" &&
+    endpoints.signingKey.trim() !== "" &&
+    Array.isArray(endpoints.currencies)
+  );
+}
+
+/** Fetches and parses `homeDomain`'s `stellar.toml` through the shared
+ * database cache -- the entry point `../services/auth.ts` uses. */
 export async function discoverAnchorSepEndpoints(
   homeDomain: string,
   fetchImpl: FetchLike = defaultFetch,
+  options: DiscoverAnchorSepEndpointsOptions = {},
 ): Promise<AnchorSepEndpoints> {
-  const body = await fetchAnchorToml(homeDomain, fetchImpl);
-  return parseSepEndpoints(body, homeDomain);
+  const db = options.db ?? defaultDb;
+  const { store } = await ensureAnchorCacheScope(db, homeDomain);
+  const key = anchorCacheKey(homeDomain, "toml");
+  const previous = await store.peek<AnchorSepEndpoints>(key, isValidAnchorSepEndpoints);
+  const result = await store.getOrFetch<AnchorSepEndpoints>({
+    key,
+    freshTtlMs: TOML_DISCOVERY_CACHE_TTL_MS,
+    maxStaleMs: TOML_DISCOVERY_CACHE_MAX_STALE_MS,
+    now: options.now,
+    forceRefresh: options.forceRefresh,
+    validate: isValidAnchorSepEndpoints,
+    fetcher: async () => {
+      const body = await fetchAnchorToml(homeDomain, fetchImpl);
+      const parsed = parseSepEndpoints(body, homeDomain);
+      if (previous?.value.signingKey && parsed.signingKey !== previous.value.signingKey) {
+        // A changed signing key invalidates every value derived from the
+        // old anchor identity. The new toml value is written after this
+        // fetcher resolves.
+        await store.deletePrefix("anchor:");
+      }
+      return parsed;
+    },
+  });
+  return result.value;
 }

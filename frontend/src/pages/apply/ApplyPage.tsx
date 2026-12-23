@@ -79,6 +79,7 @@ function formFromApplication(application: ProviderApplication, rate: string, dec
  */
 export function ApplyPage() {
   const [session, setSession] = useState<Session | undefined>(() => getSession());
+  const [error, setError] = useState<string | undefined>(undefined);
 
   const categoriesQuery = useCategories();
   const applicationQuery = useOwnProviderApplication(session);
@@ -132,9 +133,10 @@ export function ApplyPage() {
             </div>
           </li>
         </ol>
+        {error && <p className="form-error" role="alert">{error}</p>}
         <SignInPanel
           onSignedIn={setSession}
-          onRateLimited={(waitMs) => setError(`Too many failed sign-in attempts. Please wait ${Math.ceil(waitMs / 1000)} second${Math.ceil(waitMs / 1000) !== 1 ? "s" : ""} before trying again.`}
+          onRateLimited={(waitMs) => setError(`Too many failed sign-in attempts. Please wait ${Math.ceil(waitMs / 1000)} second${Math.ceil(waitMs / 1000) !== 1 ? "s" : ""} before trying again.`)}
           intro="Sign in with your passkey — no email, no password, no wallet app. First time here? The same tap creates your account."
         />
       </div>

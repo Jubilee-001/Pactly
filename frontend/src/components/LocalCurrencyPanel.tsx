@@ -1,7 +1,8 @@
 import { useState } from "react";
 
 import { ApiError } from "../api/client";
-import type { LocalDepositView } from "../api/types";
+import type { LocalDepositView, Sep12KycInfo } from "../api/types";
+import { Sep12KycForm } from "./Sep12KycForm";
 import { TryAmount } from "./TryAmount";
 import { useTryRate } from "../api/hooks";
 
@@ -14,6 +15,9 @@ export interface LocalCurrencyPanelProps {
   onSimulate: () => void;
   /** After a failed transfer: open a fresh one. */
   onRetry: () => void;
+  /** Issue #258: outstanding identity fields from the anchor, if any. */
+  kyc?: Sep12KycInfo;
+  onSubmitKyc?: (fields: Record<string, string | File>) => Promise<void>;
 }
 
 function CopyRow({ label, value }: { label: string; value: string }) {
@@ -46,7 +50,7 @@ function CopyRow({ label, value }: { label: string; value: string }) {
  * pivot), so this panel never offers another rail. SEP vocabulary never
  * appears (NFR9); neither does the escrow asset.
  */
-export function LocalCurrencyPanel({ deposit, amount, busy, onSimulate, onRetry }: LocalCurrencyPanelProps) {
+export function LocalCurrencyPanel({ deposit, amount, busy, onSimulate, onRetry, kyc, onSubmitKyc }: LocalCurrencyPanelProps) {
   const { bankDetails } = deposit;
   const { currency, isFallback } = useTryRate();
   const currencyLabel = isFallback ? "local currency" : currency;
@@ -81,6 +85,17 @@ export function LocalCurrencyPanel({ deposit, amount, busy, onSimulate, onRetry 
       {deposit.status === "paying" && (
         <p className="local-deposit__how">Your transfer is in. Pactly is confirming it — this usually takes a moment.</p>
       )}
+      {deposit.status === "processing" && (
+        <p className="local-deposit__how" role="status">Your details are being checked. This usually takes a moment — we'll continue automatically once approved.</p>
+      )}
+      {(deposit.status === "needs_information" || deposit.status === "rejected") && (
+        <Sep12KycForm
+          fields={kyc?.fields ?? deposit.kyc?.fields ?? []}
+          kyc={kyc ?? deposit.kyc}
+          busy={busy}
+          onSubmit={onSubmitKyc ?? (async () => undefined)}
+        />
+      )}
       {deposit.sandbox && deposit.status === "waiting" && (
         <button type="button" className="button-primary" disabled={busy} onClick={onSimulate}>
           {busy ? "Confirming…" : `Confirm ${currencyLabel} sent`}
@@ -106,6 +121,15 @@ export function localDepositErrorMessage(error: unknown): string {
     }
     if (error.code === "HOLD_EXPIRED") {
       return "This hold has expired. The slot may already be taken again.";
+    }
+    if (error.code === "INVALID_KYC_FIELDS") {
+      return error.message;
+    }
+    if (error.code === "KYC_FILE_TOO_LARGE") {
+      return "That file is too large. Choose a smaller file.";
+    }
+    if (error.code === "ANCHOR_AUTH_REQUIRED") {
+      return "Your bank sign-in expired. Try again to reconnect.";
     }
     if (error.status === 401) {
       return "unauthorized";

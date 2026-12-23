@@ -16,6 +16,9 @@ import { Asset, StrKey } from "@stellar/stellar-sdk";
 import { parse, type TomlTable } from "smol-toml";
 
 import { config } from "../config.js";
+import { anchorCacheKey, ensureAnchorCacheScope } from "../cache/anchor-scope.js";
+import { resetCacheStoresForTests } from "../cache/store.js";
+import { db as defaultDb, type Db } from "../db/client.js";
 import { AnchorDiscoveryError } from "./errors.js";
 import { fetchAnchorToml, type FetchLike } from "./stellar-toml.js";
 
@@ -98,33 +101,59 @@ export function resolveUsdcAssetFromToml(
   return { code, issuer, contractId };
 }
 
-let cachedUsdcAsset: UsdcAsset | undefined;
+export const USDC_ASSET_CACHE_TTL_MS = 5 * 60_000;
+export const USDC_ASSET_CACHE_MAX_STALE_MS = 24 * 60 * 60 * 1000;
 
 export interface ResolveUsdcAssetOptions {
   /** Overrides the anchor toml fetch -- defaults to the real network call. */
   fetchImpl?: FetchLike;
-  /** Bypasses (and, on success, refreshes) the module-level cache -- a
-   * test's own concern; the real caller never sets this. */
+  /** Bypasses (and, on success, refreshes) the cached value -- a test's own
+   * concern; the real caller never sets this. */
   forceRefresh?: boolean;
+  /** Database whose cache table backs the resolved asset. */
+  db?: Db;
+  /** Injectable clock returning epoch milliseconds. */
+  now?: () => number;
+}
+
+function isValidUsdcAsset(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const asset = value as Partial<UsdcAsset>;
+  return (
+    typeof asset.code === "string" &&
+    asset.code.trim() !== "" &&
+    typeof asset.issuer === "string" &&
+    asset.issuer.trim() !== "" &&
+    typeof asset.contractId === "string" &&
+    asset.contractId.trim() !== ""
+  );
 }
 
 /**
- * Resolves the anchor's USDC asset and SAC contract id, fetching
- * `stellar.toml` only once per process (subsequent calls return the cached
- * value) -- the single place `services/booking.ts`'s `holdSlot` gets the
- * `tokenAddress` every booking hold carries.
+ * Resolves the anchor's USDC asset and SAC contract id through the
+ * stale-while-revalidate cache -- the single place `services/booking.ts`'s
+ * `holdSlot` gets the `tokenAddress` every booking hold carries.
  */
 export async function resolveUsdcAsset(options: ResolveUsdcAssetOptions = {}): Promise<UsdcAsset> {
-  if (cachedUsdcAsset && !options.forceRefresh) {
-    return cachedUsdcAsset;
-  }
-  const tomlBody = await fetchAnchorToml(config.anchorHomeDomain, options.fetchImpl);
-  const asset = resolveUsdcAssetFromToml(tomlBody, config.anchorHomeDomain, config.stellarNetworkPassphrase);
-  cachedUsdcAsset = asset;
-  return asset;
+  const db = options.db ?? defaultDb;
+  const homeDomain = config.anchorHomeDomain;
+  const { store } = await ensureAnchorCacheScope(db, homeDomain);
+  const result = await store.getOrFetch<UsdcAsset>({
+    key: anchorCacheKey(homeDomain, "usdc"),
+    freshTtlMs: USDC_ASSET_CACHE_TTL_MS,
+    maxStaleMs: USDC_ASSET_CACHE_MAX_STALE_MS,
+    now: options.now,
+    forceRefresh: options.forceRefresh,
+    validate: isValidUsdcAsset,
+    fetcher: async () => {
+      const tomlBody = await fetchAnchorToml(homeDomain, options.fetchImpl);
+      return resolveUsdcAssetFromToml(tomlBody, homeDomain, config.stellarNetworkPassphrase);
+    },
+  });
+  return result.value;
 }
 
-/** Test-only: clears the module-level cache so each test starts fresh. */
+/** Test-only: clears the cached USDC asset so each test starts fresh. */
 export function resetUsdcAssetCacheForTests(): void {
-  cachedUsdcAsset = undefined;
+  resetCacheStoresForTests([{ suffix: ":usdc" }]);
 }

@@ -97,6 +97,16 @@ function optionalPositiveInt(name: string, fallback: number): number {
   return value;
 }
 
+/** An optional non-negative integer, falling back to `fallback`. */
+function optionalNonNegativeInt(name: string, fallback: number): number {
+  const raw = optional(name, String(fallback));
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) {
+    throw new ConfigError(`Environment variable ${name} must be a non-negative integer, got "${raw}"`);
+  }
+  return value;
+}
+
 /** An optional `true`/`false`, falling back to `fallback`. */
 function optionalBoolean(name: string, fallback: boolean): boolean {
   const raw = optional(name, String(fallback)).toLowerCase();
@@ -190,6 +200,10 @@ export interface Config {
    * (which overwrites that header) and off elsewhere, where a client could
    * set it to anything. */
   trustProxy: boolean;
+  /** Issue #257: slippage allowance for path-payment swaps, in basis points. */
+  swapSlippageBps: number;
+  /** Issue #257: how long a quoted path-payment swap stays valid, in seconds. */
+  swapQuoteTtlSeconds: number;
 }
 
 function loadConfig(): Config {
@@ -217,6 +231,8 @@ function loadConfig(): Config {
     rateLimitDiscoveryMax: optionalPositiveInt("PACTLY_RATE_LIMIT_DISCOVERY_MAX", 120),
     rateLimitBookingMax: optionalPositiveInt("PACTLY_RATE_LIMIT_BOOKING_MAX", 300),
     trustProxy: optionalBoolean("PACTLY_TRUST_PROXY", process.env.VERCEL === "1"),
+    swapSlippageBps: optionalNonNegativeInt("SWAP_SLIPPAGE_BPS", 100),
+    swapQuoteTtlSeconds: optionalPositiveInt("SWAP_QUOTE_TTL_SECONDS", 60),
   };
 }
 

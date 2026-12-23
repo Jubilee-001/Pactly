@@ -23,6 +23,9 @@ export interface NewCashOut {
   fiatCurrency: string;
   anchorStatus: string;
   status: CashOutState;
+  reason?: string | null;
+  kycStatus?: string | null;
+  kycStatusUpdatedAt?: number | null;
   moreInfoUrl?: string | null;
   paymentBuiltHash?: string | null;
   createdAt: number;
@@ -52,9 +55,17 @@ export async function getCashOutForProvider(
 }
 
 export interface CashOutPatch {
+  anchorTransactionId?: string;
+  treasuryAccount?: string;
+  memo?: string;
+  memoType?: string;
+  fiatAmount?: string;
+  fiatCurrency?: string;
   anchorStatus?: string;
   status?: CashOutState;
   reason?: string | null;
+  kycStatus?: string | null;
+  kycStatusUpdatedAt?: number | null;
   moreInfoUrl?: string | null;
   paymentBuiltHash?: string | null;
   paymentTxHash?: string | null;

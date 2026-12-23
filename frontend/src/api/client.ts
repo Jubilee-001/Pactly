@@ -73,6 +73,30 @@ export function apiGet<T>(path: string, token?: string): Promise<T> {
   return request<T>(path, { headers: authHeaders(token) });
 }
 
+/** Issue #258: multipart upload for SEP-12 identity fields. Browsers set
+ * the multipart boundary themselves, so callers must not send a JSON
+ * content-type with a FormData body. */
+export async function apiPostForm<T>(path: string, form: FormData, token?: string): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`/api${path}`, {
+      method: "POST",
+      headers: authHeaders(token),
+      body: form,
+    });
+  } catch {
+    throw new ApiError({ code: "NETWORK", message: "Connection dropped. Your details are untouched." }, 0);
+  }
+  if (!response.ok) {
+    const envelope = await response
+      .json()
+      .catch(() => ({ code: "unknown_error", message: "Connection dropped. Your details are untouched." }));
+    throw new ApiError(envelope as ApiErrorEnvelope, response.status);
+  }
+  if (response.status === 204) return undefined as T;
+  return (await response.json()) as T;
+}
+
 export function apiPost<T>(path: string, body: unknown, token?: string, options: ApiRequestOptions = {}): Promise<T> {
   return request<T>(path, {
     method: "POST",

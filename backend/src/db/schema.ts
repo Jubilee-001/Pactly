@@ -128,12 +128,6 @@ export const providerProfiles = sqliteTable("provider_profiles", {
    * shop as not taking bookings and `holdSlot` refuses a new hold; existing
    * bookings, locks, releases and disputes are untouched. */
   bookingsPaused: integer("bookings_paused", { mode: "boolean" }).notNull().default(false),
-  /** An admin suspension (not the shop's own pause). Non-null while the
-   * shop is suspended: it is hidden from discovery and search and cannot
-   * take new bookings. Clearing both puts the shop back into discovery
-   * with no re-approval. Existing bookings are never touched. */
-  suspendedAt: integer("suspended_at"),
-  suspensionReason: text("suspension_reason"),
   /** Issue #128: notice text shown on public profile and booking page
    * until `noticeEndDate`. Non-null means the notice is active. */
   noticeText: text("notice_text").notNull().default(''),
@@ -151,13 +145,6 @@ export const providerProfiles = sqliteTable("provider_profiles", {
    * A client cancelling, a refund, or a dispute with any other reason never
    * touches it. */
   providerCancellationCount: integer("provider_cancellation_count").notNull().default(0),
-  /**
-   * Admin suspension of a shop: `suspendedAt` hides it from discovery and
-   * booking until cleared; `suspensionReason` is the latest reason an admin
-   * gave. Once cleared, the shop returns without a second approval.
-   */
-  suspendedAt: integer("suspended_at"),
-  suspensionReason: text("suspension_reason"),
   createdAt: integer("created_at").notNull(),
 }, (table) => [
   // Issue #261: discover reads approved, unsuspended shops only -- a
@@ -510,10 +497,30 @@ export const bookings = sqliteTable("bookings", {
   anchorDepositAmountIn: text("anchor_deposit_amount_in"),
   /** UTC epoch seconds -- last successful poll (or open). */
   anchorDepositUpdatedAt: integer("anchor_deposit_updated_at"),
+  /** Issue #258: SEP-12 identity status/timestamp only -- never field values. */
+  kycStatus: text("kyc_status"),
+  kycStatusUpdatedAt: integer("kyc_status_updated_at"),
   /** Hash of the unsigned change-trust XDR built when the wallet had no
    * USDC trustline -- submit matches against this the same way 3.7's
    * balance payment does. */
   anchorTrustlineTxHash: text("anchor_trustline_tx_hash"),
+  /**
+   * Issue #257: the strict-receive path payment quote that converts one of
+   * the client's other assets into the missing USDC for the deposit -- the
+   * quoted source asset, intermediate path, quoted send amount, maximum send
+   * ceiling (quoted amount plus slippage), missing USDC destination amount,
+   * expiry and submission binding. All amounts are integer smallest-unit
+   * strings; `swap_quoted_path` is a JSON array of SEP asset descriptors.
+   */
+  swapSourceAsset: text("swap_source_asset"),
+  swapQuotedPath: text("swap_quoted_path"),
+  swapQuotedSendAmount: text("swap_quoted_send_amount"),
+  swapMaxSendAmount: text("swap_max_send_amount"),
+  swapMissingAmount: text("swap_missing_amount"),
+  swapQuoteExpiresAt: integer("swap_quote_expires_at"),
+  swapBuiltHash: text("swap_built_hash"),
+  swapTxHash: text("swap_tx_hash"),
+  swapCompletedAt: integer("swap_completed_at"),
   /**
    * Story 4.3/issue #2: set exactly once, in the same transaction that
    * writes `escrowState = "released"`, and only when the provider's
@@ -598,7 +605,7 @@ export const reviews = sqliteTable("reviews", {
  * own plain-language state (see `services/cashOut.ts`); `anchorStatus`
  * keeps the anchor's raw value for polling and support.
  */
-export const CASH_OUT_STATES = ["awaiting_signature", "waiting", "sent", "paid_out", "failed"] as const;
+export const CASH_OUT_STATES = ["awaiting_signature", "waiting", "sent", "paid_out", "failed", "needs_information", "processing", "rejected"] as const;
 export type CashOutState = (typeof CASH_OUT_STATES)[number];
 
 export const cashOuts = sqliteTable("cash_outs", {
@@ -619,6 +626,9 @@ export const cashOuts = sqliteTable("cash_outs", {
   /** The anchor's own plain reason once it reports `error`, never a raw body. */
   reason: text("reason"),
   moreInfoUrl: text("more_info_url"),
+  /** Issue #258: SEP-12 customer status/timestamp only -- never field values. */
+  kycStatus: text("kyc_status"),
+  kycStatusUpdatedAt: integer("kyc_status_updated_at"),
   /** Hash of the unsigned payment built for this cash-out (submit binding). */
   paymentBuiltHash: text("payment_built_hash"),
   paymentTxHash: text("payment_tx_hash"),
@@ -1056,6 +1066,22 @@ export const escrowEvents = sqliteTable("escrow_events", {
 }, (table) => [
   index("idx_escrow_events_booking_wallet").on(table.bookingId, table.walletAddress),
 ]);
+
+/**
+ * Issue #259: persisted stale-while-revalidate cache for anchor discovery
+ * documents, prices and limits. Values are JSON text, timestamps are epoch
+ * milliseconds; `failed_at` records the last failed refresh without
+ * discarding the previous usable value.
+ */
+export const cacheEntries = sqliteTable("cache_entries", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+  fetchedAt: integer("fetched_at").notNull(),
+  freshTtlMs: integer("fresh_ttl_ms").notNull(),
+  maxStaleMs: integer("max_stale_ms").notNull(),
+  failedAt: integer("failed_at"),
+  updatedAt: integer("updated_at").notNull(),
+});
 
 /**
  * Issue #264: one row per background job (`src/jobs/registry.ts`). The

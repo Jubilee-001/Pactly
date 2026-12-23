@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 
 import { is } from "drizzle-orm";
 import { SQLiteSyncDialect, SQLiteTable, getTableConfig } from "drizzle-orm/sqlite-core";
+import Database from "better-sqlite3";
 import type BetterSqlite3 from "better-sqlite3";
 
 import {
@@ -34,7 +35,7 @@ import { listEscrowEventsForParties } from "../src/db/escrowEvents.js";
 import { listReviewsForProvider } from "../src/db/reviews.js";
 import { listSavedShopsForClient } from "../src/db/savedShops.js";
 import { listClientWaitlist, listWaitlistForDate } from "../src/services/waitlist.js";
-import { INDEXES, runMigrations } from "../src/db/migrations.js";
+import { INDEXES, MIGRATIONS, runMigrations } from "../src/db/migrations.js";
 import * as schema from "../src/db/schema.js";
 import { closeDatabase, openTestDatabase } from "./helpers.js";
 
@@ -294,9 +295,11 @@ test("every migrated index is declared in schema.ts with the same table, columns
 });
 
 test("the migration builds missing indexes over existing rows, and is a no-op once they exist", () => {
-  const result = openTestDatabase();
+  // A pre-versioning database carrying only the baseline schema (newer
+  // migrations 002+ have never run on it).
+  const sqlite = new Database(":memory:");
   try {
-    const { sqlite } = result;
+    runMigrations(sqlite, { migrations: MIGRATIONS.slice(0, 1) });
     sqlite.exec(`INSERT INTO categories (id, name, slug) VALUES ('c', 'C', 'c')`);
     sqlite.exec(`INSERT INTO provider_profiles (id, wallet_address, category_id, session_format, session_length_minutes,
       price_amount, deposit_rate_bps, cancellation_window_hours, is_approved, created_at)
@@ -309,6 +312,10 @@ test("the migration builds missing indexes over existing rows, and is a no-op on
       insert.run(`b${i}`, `wallet-${i % 7}`, i % 3 === 0 ? null : `contract-${i % 11}`, i % 2 === 0 ? null : "released");
     }
     for (const index of INDEXES) sqlite.exec(`DROP INDEX ${index.name}`);
+    // Simulate a database created before this migration existed: no
+    // version table, so the baseline migration rebuilds the missing indexes
+    // and the newer migrations apply on top.
+    sqlite.exec("DROP TABLE schema_migrations");
 
     runMigrations(sqlite);
     assert.deepEqual(migratedIndexes(sqlite).map((index) => index.name), INDEXES.map((index) => index.name).sort());
@@ -323,6 +330,6 @@ test("the migration builds missing indexes over existing rows, and is a no-op on
     const changesAfter = sqlite.prepare(`SELECT total_changes() AS n`).get() as { n: number };
     assert.equal(changesAfter.n, changesBefore.n);
   } finally {
-    closeDatabase(result);
+    sqlite.close();
   }
 });

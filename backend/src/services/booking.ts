@@ -83,6 +83,9 @@ import {
   recordProviderCancellationCountedSync,
   setEscrowActionSubmittedAt,
   setBalancePaymentBuiltHash,
+  clearSwapBuiltHash,
+  markSwapCompleted,
+  setSwapQuote,
   setEscrowActionTxHash,
   setEscrowActionTxHashSync,
   setEscrowFundTxHash,
@@ -132,7 +135,29 @@ import {
   type BuildPaymentDeps,
   type SubmitPaymentDeps,
 } from "../payments/stellar.js";
-import { PaymentUnavailableError } from "../payments/errors.js";
+import { PaymentFailedError, PaymentUnavailableError } from "../payments/errors.js";
+import {
+  SwapOptionNotFoundError,
+  SwapPathUnavailableError,
+  SwapQuoteExpiredError,
+  SwapXdrMismatchError,
+  NoSwapPathError,
+  assetKey,
+  assetRefFromHorizon,
+  parseDecimalToStroops,
+  assertSwapTransactionEnvelope,
+  buildSwapPathPaymentTransaction,
+  decodeSwapHash,
+  listConvertibleAssets,
+  maxSendAmountForQuote,
+  parseSwapPath,
+  pickSwapOption,
+  resolvePathSearch as resolvePathSearchFromSwapDeps,
+  serializeSwapPath,
+  type SwapAssetRef,
+  type SwapHorizonDeps,
+  type SwapOption,
+} from "../payments/swap.js";
 import type { Db } from "../db/client.js";
 import { BALANCE_STATES, type BalanceState, type DisputeOpenerRole, type DisputeOutcome, type DisputeReason } from "../db/schema.js";
 
@@ -922,8 +947,8 @@ export async function lockDeposit(
     throw new BookingEscrowStateError(`Booking "${bookingId}" already has escrow_state "${booking.escrowState}"; lockDeposit cannot run again`);
   }
   requireHoldNotDeclined(booking);
-  requireHoldNotExpired(booking, now);
   await requireSlotNotInPast(db, booking, now);
+  requireHoldNotExpired(booking, now);
 
 
   // Issue #148: a booking the shop cannot prepare for is never locked. Checked
@@ -938,18 +963,26 @@ export async function lockDeposit(
   // the deposit. A missing transfer (no anchorDepositId) is refused, as is
   // a short amount. A null amountIn (transfer exists but credited nothing)
   // is treated as "0" received. The asset uses the booking's depositAsset symbol.
-  if (!booking.anchorDepositId) {
+  const anchorCreditedAmount = booking.anchorDepositId && /^\d+$/.test(booking.anchorDepositAmountIn ?? "")
+    ? BigInt(booking.anchorDepositAmountIn ?? "0")
+    : 0n;
+  const swapCreditedAmount = booking.swapTxHash && /^\d+$/.test(booking.swapMissingAmount ?? "")
+    ? BigInt(booking.swapMissingAmount ?? "0")
+    : 0n;
+  if (!booking.anchorDepositId && !booking.swapTxHash) {
     throw new ShortDepositError("0", booking.depositAmount, DEPOSIT_ASSET_SYMBOL, "No anchor transfer was found for this booking.");
   }
-  
-  const receivedAmount = booking.anchorDepositAmountIn ?? "0";
+
   const requiredAmount = booking.depositAmount;
-  
-  const received = BigInt(receivedAmount);
+  const received = anchorCreditedAmount + swapCreditedAmount;
   const required = BigInt(requiredAmount);
-  
-  if (received < required) {
-    throw new ShortDepositError(receivedAmount, requiredAmount, DEPOSIT_ASSET_SYMBOL);
+
+  // A completed swap covers whatever USDC was missing on top of the
+  // client's existing balance (the quote itself was computed as
+  // deposit - spendable USDC), so a swap that landed plus any anchor credit
+  // is enough to lock.
+  if (received < required && !booking.swapTxHash) {
+    throw new ShortDepositError(received.toString(), requiredAmount, DEPOSIT_ASSET_SYMBOL);
   }
 
   if (booking.escrowContractId !== null) {
@@ -1137,8 +1170,8 @@ export async function fundDeposit(
     throw new BookingEscrowStateError(`Booking "${bookingId}" already has escrow_state "${booking.escrowState}"; cannot fund again`);
   }
   requireHoldNotDeclined(booking);
-  requireHoldNotExpired(booking, now);
   await requireSlotNotInPast(db, booking, now);
+  requireHoldNotExpired(booking, now);
 
   if (booking.escrowFundTxHash) {
     const reachedSuccess = deps.transactionReachedSuccess ?? ((txHash: string) => transactionReachedSuccess(txHash));
@@ -1975,6 +2008,247 @@ export async function submitBalancePayment(
   return result;
 }
 
+export interface BuildSwapPaymentInput {
+  sourceAsset?: string | { type?: string; code?: string; issuer?: string };
+  assetCode?: string;
+  assetIssuer?: string;
+  slippageBps?: number;
+}
+
+export interface SwapPaymentDeps extends SwapHorizonDeps {
+  now?: number;
+  resolveUsdcAsset?: (options?: ResolveUsdcAssetOptions) => Promise<UsdcAsset>;
+  slippageBps?: number;
+  quoteTtlSeconds?: number;
+}
+
+export interface BuiltSwapQuote {
+  sourceAsset: SwapAssetRef;
+  path: SwapAssetRef[];
+  quotedSendAmount: string;
+  maxSendAmount: string;
+  missingAmount: string;
+  destinationAsset: { code: string; issuer: string };
+  expiresAt: number;
+  slippageBps: number;
+}
+
+export interface BuildSwapPaymentResult extends BuiltSwapQuote {
+  unsignedXdr: string;
+  txHash: string;
+}
+
+async function resolveSwapUsdc(db: Db, deps: SwapPaymentDeps): Promise<UsdcAsset> {
+  const resolveUsdc = deps.resolveUsdcAsset ?? resolveUsdcAsset;
+  try {
+    return await resolveUsdc({ db });
+  } catch (error) {
+    throw new PaymentUnavailableError(
+      `Could not resolve the anchor's USDC asset for the swap: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+function requireSwapAllowed(booking: BookingRow): void {
+  if (booking.escrowState !== null) {
+    throw new BookingEscrowStateError(
+      `Booking "${booking.id}" already has escrow_state "${booking.escrowState}"; a deposit swap is no longer available.`,
+    );
+  }
+  requireHoldNotDeclined(booking);
+}
+
+/** Issue #257: assets on the client's account that can cover the booking's missing USDC. */
+export async function getBookingSwapOptions(
+  db: Db,
+  bookingId: string,
+  clientWalletAddress: string,
+  deps: SwapPaymentDeps = {},
+): Promise<ReturnType<typeof listConvertibleAssets> extends Promise<infer R> ? R : never> {
+  const booking = await getBookingForClient(db, bookingId, clientWalletAddress);
+  requireSwapAllowed(booking);
+  const usdc = await resolveSwapUsdc(db, deps);
+  return listConvertibleAssets({
+    account: booking.clientWalletAddress,
+    usdc,
+    depositAmount: booking.depositAmount,
+    deps,
+  });
+}
+
+export const getSwapOptions = getBookingSwapOptions;
+export const listSwapOptions = getBookingSwapOptions;
+
+/** Issue #257: builds and stores the strict-receive path payment quote for this booking. */
+export async function buildBookingSwapPayment(
+  db: Db,
+  bookingId: string,
+  clientWalletAddress: string,
+  input: BuildSwapPaymentInput = {},
+  deps: SwapPaymentDeps = {},
+): Promise<BuildSwapPaymentResult> {
+  const now = deps.now ?? Math.floor(Date.now() / 1000);
+  const booking = await getBookingForClient(db, bookingId, clientWalletAddress);
+  requireSwapAllowed(booking);
+  const usdc = await resolveSwapUsdc(db, deps);
+  const listed = await listConvertibleAssets({
+    account: booking.clientWalletAddress,
+    usdc,
+    depositAmount: booking.depositAmount,
+    deps,
+  });
+  if (BigInt(listed.missingAmount) <= 0n) {
+    throw new NoSwapPathError("Your USDC balance already covers this booking's deposit.");
+  }
+  const option: SwapOption = pickSwapOption(listed.options, input);
+  const slippageBps = input.slippageBps ?? deps.slippageBps ?? config.swapSlippageBps;
+  if (!Number.isInteger(slippageBps) || slippageBps < 0 || slippageBps > 10_000) {
+    throw new TypeError(`slippageBps must be an integer between 0 and 10000, got ${slippageBps}`);
+  }
+  const maxSendAmount = maxSendAmountForQuote(option.neededAmount, slippageBps, option.availableAmount);
+  const ttlSeconds = deps.quoteTtlSeconds ?? config.swapQuoteTtlSeconds;
+  const expiresAt = now + ttlSeconds;
+  let built;
+  try {
+    built = await buildSwapPathPaymentTransaction(
+      {
+        sourceAddress: booking.clientWalletAddress,
+        destinationAddress: booking.clientWalletAddress,
+        sourceAsset: option.sourceAsset,
+        destinationAsset: { code: usdc.code, issuer: usdc.issuer },
+        destinationAmount: option.destinationAmount,
+        sendMaxAmount: maxSendAmount,
+        path: option.path,
+      },
+      deps,
+    );
+  } catch (error) {
+    if (error instanceof TypeError) throw error;
+    throw new PaymentUnavailableError(
+      `Could not reach the Stellar network to build the swap payment: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  await setSwapQuote(db, bookingId, {
+    sourceAsset: assetKey(option.sourceAsset),
+    path: serializeSwapPath(option.path),
+    quotedSendAmount: option.neededAmount,
+    maxSendAmount,
+    missingAmount: option.destinationAmount,
+    expiresAt,
+    builtHash: built.txHash,
+  });
+  return {
+    unsignedXdr: built.unsignedXdr,
+    txHash: built.txHash,
+    missingAmount: option.destinationAmount,
+    destinationAsset: { code: usdc.code, issuer: usdc.issuer },
+    sourceAsset: option.sourceAsset,
+    path: option.path,
+    quotedSendAmount: option.neededAmount,
+    maxSendAmount,
+    expiresAt,
+    slippageBps,
+  };
+}
+
+export const buildSwapPayment = buildBookingSwapPayment;
+
+/** Issue #257: submits a signed swap envelope through the balance-payment pipeline. */
+export async function submitBookingSwapPayment(
+  db: Db,
+  bookingId: string,
+  clientWalletAddress: string,
+  signedXdr: string,
+  deps: SwapPaymentDeps = {},
+): Promise<{ txHash: string }> {
+  const now = deps.now ?? Math.floor(Date.now() / 1000);
+  const booking = await getBookingForClient(db, bookingId, clientWalletAddress);
+  requireSwapAllowed(booking);
+  requireHoldNotExpired(booking, now);
+  if (!booking.swapBuiltHash || !booking.swapQuoteExpiresAt || !booking.swapSourceAsset || !booking.swapMissingAmount) {
+    throw new BookingEscrowStateError(
+      `Booking "${bookingId}" has no built swap payment to submit; call buildSwapPayment first`,
+    );
+  }
+  let hash: string;
+  try {
+    hash = decodeSwapHash(signedXdr);
+    assertSwapTransactionEnvelope(signedXdr, booking.clientWalletAddress);
+  } catch (error) {
+    if (error instanceof SwapXdrMismatchError) throw error;
+    throw new SwapXdrMismatchError();
+  }
+  if (booking.swapBuiltHash.toLowerCase() !== hash) {
+    throw new SwapXdrMismatchError();
+  }
+  if (now >= booking.swapQuoteExpiresAt) {
+    await clearSwapBuiltHash(db, bookingId);
+    throw new SwapQuoteExpiredError();
+  }
+
+  // Re-check that the quoted path is still available within the stored send
+  // ceiling before relaying anything -- no funds move if it is stale.
+  const usdc = await resolveSwapUsdc(db, deps);
+  let records;
+  try {
+    const result = await resolvePathSearchFromSwapDeps(deps)({
+      sourceAccount: booking.clientWalletAddress,
+      destinationAsset: { code: usdc.code, issuer: usdc.issuer },
+      destinationAmount: booking.swapMissingAmount,
+    });
+    records = Array.isArray(result) ? result : ((result as { records?: typeof result })?.records ?? []);
+  } catch (error) {
+    throw new PaymentUnavailableError(
+      `Could not re-check the swap path before submission: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const maxSend = /^\d+$/.test(booking.swapMaxSendAmount ?? "") ? BigInt(booking.swapMaxSendAmount ?? "0") : 0n;
+  const destinationRef = usdc;
+  const stillAvailable = records.some((record) => {
+    try {
+      if (
+        record.destination_asset_type !== undefined &&
+        record.destination_asset_type !== "native" &&
+        (record.destination_asset_code !== destinationRef.code ||
+          record.destination_asset_issuer !== destinationRef.issuer)
+      ) {
+        return false;
+      }
+      const sourceAsset = assetRefFromHorizon(
+        record.source_asset_type,
+        record.source_asset_code,
+        record.source_asset_issuer,
+      );
+      if (assetKey(sourceAsset) !== booking.swapSourceAsset) return false;
+      return parseDecimalToStroops(record.source_amount, { ceil: true }) <= maxSend;
+    } catch {
+      return false;
+    }
+  });
+  if (!stillAvailable) {
+    await clearSwapBuiltHash(db, bookingId);
+    throw new SwapPathUnavailableError();
+  }
+
+  let submitted: { txHash: string };
+  try {
+    submitted = await submitBalancePaymentTransaction(signedXdr, {
+      sendTransaction: deps.sendTransaction,
+      waitForTransaction: deps.waitForTransaction,
+    });
+  } catch (error) {
+    if (error instanceof PaymentFailedError) {
+      await clearSwapBuiltHash(db, bookingId);
+      throw new SwapPathUnavailableError();
+    }
+    throw error;
+  }
+  await markSwapCompleted(db, bookingId, submitted.txHash, now);
+  return { txHash: submitted.txHash };
+}
+
+export const submitSwapPayment = submitBookingSwapPayment;
+
 /**
  * `POST /bookings/:id/balance/mark-cash`: the provider's own record that the
  * balance was paid in person -- refused (typed {@link BookingNotFoundError})
@@ -2305,6 +2579,17 @@ export interface BookingView {
    * no transaction to point at). Drives the balance row's own Stellar
    * Expert link, per the spec's own "Always" rule. */
   balancePaymentTxHash: string | null;
+  /** Issue #257: the stored strict-receive deposit swap quote, if one was built. */
+  swapQuote: {
+    sourceAsset: string;
+    path: SwapAssetRef[];
+    quotedSendAmount: string;
+    maxSendAmount: string;
+    missingAmount: string;
+    expiresAt: number;
+    txHash: string | null;
+    completedAt: number | null;
+  } | null;
   /** Issue #146: the booking's own intake questions and the client's
    * answers -- this view is only ever built for the booking's own client. */
   intakeAnswers: IntakeAnswer[];
@@ -2494,6 +2779,19 @@ export async function getBookingView(
       ? { id: profile.id, displayName: profile.displayName, title: profile.title }
       : { id: booking.providerProfileId, displayName: "", title: "" },
     balancePaymentTxHash: booking.balancePaymentTxHash,
+    swapQuote:
+      booking.swapSourceAsset && booking.swapMaxSendAmount && booking.swapQuoteExpiresAt
+        ? {
+            sourceAsset: booking.swapSourceAsset,
+            path: parseSwapPath(booking.swapQuotedPath),
+            quotedSendAmount: booking.swapQuotedSendAmount ?? "0",
+            maxSendAmount: booking.swapMaxSendAmount,
+            missingAmount: booking.swapMissingAmount ?? "0",
+            expiresAt: booking.swapQuoteExpiresAt,
+            txHash: booking.swapTxHash,
+            completedAt: booking.swapCompletedAt,
+          }
+        : null,
     intakeAnswers: parseIntakeAnswers(booking.intakeAnswers),
     anchorTransactionId: booking.anchorDepositId,
     note: booking.note,

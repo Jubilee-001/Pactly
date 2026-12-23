@@ -2,7 +2,7 @@
  * for provider/category data. */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { apiDelete, apiGet, apiPost, apiPut, ApiError } from "./client";
+import { apiDelete, apiGet, apiPost, apiPostForm, apiPut, ApiError } from "./client";
 import type {
   ActionResponse,
   InPersonBalance,
@@ -58,6 +58,12 @@ import type {
   CashOutView,
   DepositWeekTotals,
   VerifiedSessionsResponse,
+  BookingSwapOptions,
+  BuildSwapPaymentResponse,
+  SwapAssetRef,
+  Sep12KycInfo,
+  StartCashOutResult,
+  CashOutKycResponse,
 } from "./types";
 import type { Session } from "../wallet";
 
@@ -247,7 +253,8 @@ export function useUpdateProviderBreaks(session: Session | undefined) {
 export function useUpdateProviderAvailability(session: Session | undefined) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (slots: number[]) => apiPut<ProviderProfile>("/me/provider/availability", { slots }, session?.token),
+    mutationFn: (input: number[] | { slots: number[]; weekday?: number }) =>
+      apiPut<ProviderProfile>("/me/provider/availability", Array.isArray(input) ? { slots: input } : input, session?.token),
     onSuccess: (profile) => {
       queryClient.setQueryData(OWN_PROVIDER_KEY(session?.walletAddress), profile);
     },
@@ -280,19 +287,6 @@ export function useReopenDate(session: Session | undefined) {
     mutationFn: (date: string) => apiDelete<ClosedDatesResponse>(`/me/provider/closed-dates/${date}`, session?.token),
     onSuccess: (result) => {
       queryClient.setQueryData(CLOSED_DATES_KEY(session?.walletAddress), result);
-      queryClient.invalidateQueries({ queryKey: ["providers"] });
-    },
-  });
-}
-
-/** An approved shop's text edits. The response keeps the original price and
- * deposit, so the form can show what stayed frozen. */
-export function useUpdateProviderProfile(session: Session | undefined) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (input: ProviderProfileEditInput) => apiPut<ProviderProfile>("/me/provider/profile", input, session?.token),
-    onSuccess: (profile) => {
-      queryClient.setQueryData(OWN_PROVIDER_KEY(session?.walletAddress), profile);
       queryClient.invalidateQueries({ queryKey: ["providers"] });
     },
   });
@@ -600,6 +594,35 @@ export function submitBalancePayment(bookingId: string, signedXdr: string, sessi
   return apiPost<BalancePaymentSubmitResponse>(`/bookings/${bookingId}/balance/submit`, { signedXdr }, session.token);
 }
 
+// ---------------------------------------------------------------------------
+// Issue #257: covering a booking deposit's missing USDC by swapping another
+// asset from the client's own account. The unsigned build requires the same
+// fresh passkey assertion as funding; submit signs and relays the envelope.
+// ---------------------------------------------------------------------------
+
+export function listDepositSwapOptions(bookingId: string, session: Session): Promise<BookingSwapOptions> {
+  return apiGet<BookingSwapOptions>(`/bookings/${bookingId}/deposit/swap`, session.token);
+}
+
+export function buildDepositSwapPayment(
+  bookingId: string,
+  input: { sourceAsset?: string | SwapAssetRef; assetCode?: string; assetIssuer?: string; slippageBps?: number },
+  assertionToken: string,
+  session: Session,
+): Promise<BuildSwapPaymentResponse> {
+  return apiPost<BuildSwapPaymentResponse>(`/bookings/${bookingId}/deposit/swap/pay`, input, session.token, {
+    assertionToken,
+  });
+}
+
+export function submitDepositSwapPayment(
+  bookingId: string,
+  signedXdr: string,
+  session: Session,
+): Promise<BalancePaymentSubmitResponse> {
+  return apiPost<BalancePaymentSubmitResponse>(`/bookings/${bookingId}/deposit/swap/submit`, { signedXdr }, session.token);
+}
+
 /** The shop declines an unlocked hold on its own slot. */
 /** The opener takes back an unresolved dispute, leaving the deposit where
  * it was. A dispute that was already resolved is refused by the server. */
@@ -718,6 +741,27 @@ export function simulateLocalDeposit(bookingId: string, session: Session): Promi
 }
 
 // ---------------------------------------------------------------------------
+// Issue #258: dynamic SEP-12 identity field collection. Values go to the
+// anchor as multipart form data; Pactly stores only status/timestamp.
+// ---------------------------------------------------------------------------
+
+export function getDepositKyc(bookingId: string, session: Session): Promise<Sep12KycInfo> {
+  return apiGet<Sep12KycInfo>(`/bookings/${bookingId}/kyc`, session.token);
+}
+
+export function submitDepositKyc(
+  bookingId: string,
+  fields: Record<string, string | File>,
+  session: Session,
+): Promise<OpenLocalDepositResponse> {
+  const form = new FormData();
+  for (const [key, value] of Object.entries(fields)) {
+    form.set(key, value);
+  }
+  return apiPostForm<OpenLocalDepositResponse>(`/bookings/${bookingId}/kyc`, form, session.token);
+}
+
+// ---------------------------------------------------------------------------
 // Issue #1 (Story 2.3): provider cash-out. The balance and the list are
 // cached queries; start/submit are imperative because each waits on a
 // wallet signature.
@@ -749,8 +793,8 @@ export function verifyCashOutAnchorChallenge(signedXdr: string, session: Session
   return apiPost<{ ok: true }>("/me/provider/anchor/verify", { signedXdr }, session.token);
 }
 
-export function startCashOut(amount: string, session: Session): Promise<StartCashOutResponse> {
-  return apiPost<StartCashOutResponse>("/me/provider/cash-out", { amount }, session.token);
+export function startCashOut(amount: string, session: Session): Promise<StartCashOutResult> {
+  return apiPost<StartCashOutResult>("/me/provider/cash-out", { amount }, session.token);
 }
 
 export function submitCashOut(cashOutId: string, signedXdr: string, session: Session): Promise<CashOutView> {
@@ -759,6 +803,28 @@ export function submitCashOut(cashOutId: string, signedXdr: string, session: Ses
 
 export function getCashOut(cashOutId: string, session: Session): Promise<CashOutView> {
   return apiGet<CashOutView>(`/me/provider/cash-out/${encodeURIComponent(cashOutId)}`, session.token);
+}
+
+export function getProviderKyc(cashOutId: string | undefined, session: Session): Promise<CashOutKycResponse> {
+  const path = cashOutId
+    ? `/me/provider/cash-out/${encodeURIComponent(cashOutId)}/kyc`
+    : "/me/provider/kyc";
+  return apiGet<CashOutKycResponse>(path, session.token);
+}
+
+export function submitProviderKyc(
+  fields: Record<string, string | File>,
+  cashOutId: string | undefined,
+  session: Session,
+): Promise<CashOutKycResponse> {
+  const form = new FormData();
+  for (const [key, value] of Object.entries(fields)) {
+    form.set(key, value);
+  }
+  const path = cashOutId
+    ? `/me/provider/cash-out/${encodeURIComponent(cashOutId)}/kyc`
+    : "/me/provider/kyc";
+  return apiPostForm<CashOutKycResponse>(path, form, session.token);
 }
 
 // ---------------------------------------------------------------------------

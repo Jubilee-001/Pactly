@@ -3,8 +3,11 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 
 import {
+  buildDepositSwapPayment,
   cancelHold,
   fundDepositWithRetry,
+  listDepositSwapOptions,
+  submitDepositSwapPayment,
   getBooking,
   getLocalDeposit,
   getQuote,
@@ -14,6 +17,7 @@ import {
   rescheduleBooking,
   reconcileBooking,
   simulateLocalDeposit,
+  submitDepositKyc,
   submitLocalDepositTrustline,
   submitSignedTransaction,
   updateIntakeAnswers,
@@ -24,7 +28,7 @@ import {
   useTryRate,
 } from "../../api/hooks";
 import { ApiError } from "../../api/client";
-import type { BookingView, HoldSlotResponse, LocalDepositView, QuoteResponse } from "../../api/types";
+import type { BookingView, BuildSwapPaymentResponse, HoldSlotResponse, LocalDepositView, QuoteResponse, SwapAssetRef } from "../../api/types";
 import { DepositPill } from "../../components/DepositPill";
 import { EscrowConfirmation } from "../../components/EscrowConfirmation";
 import { EscrowLane } from "../../components/EscrowLane";
@@ -92,6 +96,26 @@ interface FlowEngineState {
   deploySubmittedAtMs?: number;
 }
 
+function swapAssetLabel(asset: unknown): string {
+  if (typeof asset === "string") {
+    if (asset === "native") return "XLM";
+    return asset.split(":")[0] || asset;
+  }
+  if (asset && typeof asset === "object") {
+    const ref = asset as { type?: string; code?: string };
+    return ref.code ?? (ref.type === "native" ? "XLM" : "asset");
+  }
+  return "asset";
+}
+
+function formatSwapAmount(raw?: string): string {
+  if (!raw || !/^\d+$/.test(raw)) return "—";
+  const padded = raw.padStart(8, "0");
+  const whole = padded.slice(0, -7);
+  const frac = padded.slice(-7).replace(/0+$/, "");
+  return frac ? `${whole}.${frac}` : whole;
+}
+
 const SESSION_FORMAT_LABEL: Record<string, string> = {
   video: "Video call",
   in_person: "In person",
@@ -151,8 +175,6 @@ export function BookingPage() {
   // 2026-09 pivot: the anchor bank transfer is the only way to pay the
   // deposit -- there is no payment-method choice any more, so the local
   // transfer state below is always the live path once a hold exists.
-  // Issue #145: intake answers for this booking
-  const [intakeAnswers, setIntakeAnswers] = useState<Record<string, string>>({});
   const [intakeLoading, setIntakeLoading] = useState(false);
   const [localDeposit, setLocalDeposit] = useState<LocalDepositView | undefined>();
   const [clientEmail, setClientEmail] = useState("");
@@ -165,6 +187,11 @@ export function BookingPage() {
     | { kind: "retry"; address: string }
     | undefined
   >();
+  const [swapBusy, setSwapBusy] = useState(false);
+  const [swapError, setSwapError] = useState<string | undefined>();
+  const [swapNotice, setSwapNotice] = useState<string | undefined>();
+  const [swapQuote, setSwapQuote] = useState<BuildSwapPaymentResponse | undefined>();
+  const swapInFlightRef = useRef(false);
 
   // Issue #5/#7: what `GET /bookings/:id` says about this booking the moment
   // the hold comes back -- whether a deploy behind the stored contract id is
@@ -173,9 +200,8 @@ export function BookingPage() {
   // actually outstanding.
   const [bookingFacts, setBookingFacts] = useState<BookingView | undefined>();
 
-  /** Optional contact email stored on the booking so the shop can open a
-   * mailto draft after release — Pactly never sends mail itself. */
-  const [clientEmail, setClientEmail] = useState("");
+  const [disputeNote, setDisputeNote] = useState("");
+  const disputeNoteLength = disputeNote.length;
 
   // The local-currency figure this screen is showing comes from a SEP-38
   // quote. Remember *when we fetched it* so a tab left open cannot keep
@@ -257,6 +283,16 @@ export function BookingPage() {
     () => typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches,
     [],
   );
+
+  useEffect(() => {
+    const shopName = hold?.provider.displayName ?? profile?.displayName ?? "Pactly";
+    if (hold) {
+      const statusWord = phase === "idle" ? "Hold the slot" : escrowStateLabel(phase);
+      document.title = `${shopName} - ${statusWord}`;
+    } else {
+      document.title = "Pactly";
+    }
+  }, [hold, phase, profile]);
 
   // The amount the quote prices is always the authoritative deposit amount:
   // the hold's own once one exists, otherwise the profile's advertised one.
@@ -341,7 +377,13 @@ export function BookingPage() {
   // without a reload. 4s is coarse enough not to hammer the anchor.
   useEffect(() => {
     if (!hold || !session || !localDeposit) return;
-    if (localDeposit.status !== "waiting" && localDeposit.status !== "paying" && localDeposit.status !== "needs_trustline") return;
+    if (
+      localDeposit.status !== "waiting"
+      && localDeposit.status !== "paying"
+      && localDeposit.status !== "needs_trustline"
+      && localDeposit.status !== "needs_information"
+      && localDeposit.status !== "processing"
+    ) return;
     const interval = setInterval(() => {
       void getLocalDeposit(hold.bookingId, session)
         .then((next) => {
@@ -698,6 +740,88 @@ export function BookingPage() {
     void runLockFlow({ rebuild });
   }
 
+  /** Issue #257: cover a deposit's missing USDC with a strict-receive path
+   * payment from the client's own account. The unsigned quote is built only
+   * after a fresh passkey confirmation; signing and submission go through the
+   * same pipeline as a balance payment. A stale/unavailable path re-quotes
+   * once automatically before surfacing the error. */
+  async function startSwapFlow(): Promise<void> {
+    if (!hold || !session || swapInFlightRef.current) return;
+    swapInFlightRef.current = true;
+    setSwapBusy(true);
+    setSwapError(undefined);
+    setSwapNotice(undefined);
+    let shouldResumeLock = false;
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const options = await listDepositSwapOptions(hold.bookingId, session);
+        if (BigInt(options.missingAmount) <= 0n) {
+          setSwapNotice("Your USDC balance already covers the missing deposit.");
+          return;
+        }
+        const selected = options.options[0];
+        if (!selected) {
+          setSwapError("No path can convert another asset to USDC right now.");
+          return;
+        }
+        let assertionToken: string;
+        try {
+          assertionToken = await assertMoneyAction(session);
+        } catch (error) {
+          if (error instanceof SignInCancelledError) {
+            setSwapNotice("You didn't sign. Nothing changed.");
+            return;
+          }
+          throw error;
+        }
+        const quote = await buildDepositSwapPayment(
+          hold.bookingId,
+          { sourceAsset: selected.sourceAsset, slippageBps: 100 },
+          assertionToken,
+          session,
+        );
+        setSwapQuote(quote);
+        let signedXdr: string;
+        try {
+          signedXdr = await signXdr(quote.unsignedXdr, session.walletAddress);
+        } catch {
+          setSwapNotice("That didn't go through. Nothing changed.");
+          return;
+        }
+        try {
+          await submitDepositSwapPayment(hold.bookingId, signedXdr, session);
+          queryClient.invalidateQueries({ queryKey: ["bookings", hold.bookingId] });
+          setSwapNotice("Swap confirmed. Continuing to lock your deposit.");
+          shouldResumeLock = true;
+          break;
+        } catch (error) {
+          const stalePath =
+            error instanceof ApiError
+            && error.status === 409
+            && (error.code === "SWAP_PATH_UNAVAILABLE"
+              || error.code === "SWAP_QUOTE_EXPIRED"
+              || error.code === "SWAP_OPTION_UNAVAILABLE"
+              || error.code === "SWAP_UNAVAILABLE");
+          if (stalePath && attempt === 0) {
+            setSwapQuote(undefined);
+            continue;
+          }
+          throw error;
+        }
+      }
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      setSwapError(error instanceof Error ? error.message : "The swap could not be completed.");
+    } finally {
+      swapInFlightRef.current = false;
+      setSwapBusy(false);
+    }
+    if (shouldResumeLock) void runLockFlow();
+  }
+
   /** The main flow: lock (build or reuse a deploy) -> sign -> submit ->
    * fund -> sign -> submit -> reconcile. `rebuild` is only ever passed
    * explicitly, from the "Try again" action after a failed deploy submit. */
@@ -937,6 +1061,35 @@ export function BookingPage() {
     }
   }
 
+  /** Issue #258: submits the generated SEP-12 form as multipart; the backend
+   * stores only status/timestamp and resumes the deposit automatically once
+   * the anchor accepts (or returns a trustline request to finish). */
+  async function handleSubmitLocalKyc(fields: Record<string, string | File>): Promise<void> {
+    if (!hold || !session) return;
+    setLocalBusy(true);
+    setLocalNotice(undefined);
+    try {
+      const result = await submitDepositKyc(hold.bookingId, fields, session);
+      await applyLocalDepositResponse(session, hold.bookingId, result);
+    } catch (error) {
+      const message = localDepositErrorMessage(error);
+      if (message === "unauthorized") {
+        handleUnauthorized();
+        return;
+      }
+      if (error instanceof ApiError && error.code === "HOLD_EXPIRED") {
+        setHold(undefined);
+        setHoldError({ message });
+        setPhase("idle");
+        return;
+      }
+      setLocalNotice(message);
+      throw new Error(message);
+    } finally {
+      setLocalBusy(false);
+    }
+  }
+
   /**
    * Before the client can start a deposit, make sure the price on screen is
    * still one the anchor would honour. A refresh never calls the hold
@@ -1091,6 +1244,13 @@ export function BookingPage() {
   }
 
   const localReceived = localDeposit?.status === "received";
+  const storedSwapQuote = booking.data?.swapQuote ?? undefined;
+  const displayedSwapSource = swapQuote?.sourceAsset ?? storedSwapQuote?.sourceAsset;
+  const displayedSwapPath: SwapAssetRef[] = swapQuote?.path ?? storedSwapQuote?.path ?? [];
+  const displayedSwapQuoted = swapQuote?.quotedSendAmount ?? storedSwapQuote?.quotedSendAmount;
+  const displayedSwapMax = swapQuote?.maxSendAmount ?? storedSwapQuote?.maxSendAmount;
+  const displayedSwapExpiry = swapQuote?.expiresAt ?? storedSwapQuote?.expiresAt;
+  const displayedSwapTxHash = swapQuote?.txHash ?? storedSwapQuote?.txHash ?? undefined;
   // "Lock with Pactly" only ever appears once the bank transfer is in.
   const showLock = Boolean(hold) && localReceived;
   // Once the bank transfer is moving or in, the hold is no longer the
@@ -1303,41 +1463,6 @@ export function BookingPage() {
                   onChange={(event) => setClientEmail(event.target.value)}
                 />
               </div>
-              <div className="field" style={{ marginTop: "var(--space-4)" }}>
-                <label htmlFor="booking-client-email">Client email (optional)</label>
-                <input
-                  id="booking-client-email"
-                  type="email"
-                  autoComplete="email"
-                  placeholder="you@example.com"
-                  value={clientEmail}
-                  onChange={(event) => setClientEmail(event.target.value)}
-                />
-              </div>
-              <div className="field" style={{ marginTop: "var(--space-4)" }}>
-                <label htmlFor="booking-intake-questions">Intake questions</label>
-                {profile.intakeQuestions && profile.intakeQuestions.length > 0 ? (
-                  <div>
-                    {profile.intakeQuestions.map((question, i) => (
-                      <div key={question.id} style={{ marginBottom: "var(--space-2)", display: "flex", alignItems: "center" }}>
-                        <span style={{ width: "120px" }}>{question.text}</span>
-                        <input
-                          type="text"
-                          value={intakeAnswers[question.id] || ""}
-                          onChange={(event) => setIntakeAnswers({...intakeAnswers, [question.id]: event.target.value})}
-                          disabled={question.isRequired}
-                          style={{ marginLeft: "var(--space-2)", flex: 1 }}
-                        />
-                        {question.isRequired && !intakeAnswers[question.id] && (
-                          <span style={{ color: "var(--error)", fontSize: "var(--text-12)" }}>* Required</span>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p>No intake questions for this provider.</p>
-                )}
-              </div>
               <button type="button" className="button-primary" onClick={ensureSessionAndHold} disabled={connecting || holdMutation.isPending} aria-label={session ? "Hold this slot" : "Sign in and hold this slot"}>
                 {connecting ? "Signing you in…" : holdMutation.isPending ? "Holding your slot…" : session ? "Hold this slot" : "Sign in and hold this slot"}
               </button>
@@ -1371,6 +1496,7 @@ export function BookingPage() {
                     busy={localBusy}
                     onSimulate={() => void handleSimulate()}
                     onRetry={() => void retryFailedDeposit()}
+                    onSubmitKyc={handleSubmitLocalKyc}
                   />
                 )}
                 {localReceived && (
@@ -1399,6 +1525,41 @@ export function BookingPage() {
                   <p className="escrow-lane__notice" aria-live="polite">
                     {localNotice}
                   </p>
+                )}
+                {hold && !isLocked && phase === "idle" && (
+                  <div className="booking-step" aria-label="Deposit swap">
+                    {displayedSwapMax && displayedSwapExpiry && (
+                      <div>
+                        <p className="booking-step" style={{ marginBottom: "0.25rem" }}>Deposit swap quote</p>
+                        <p style={{ margin: 0 }}>
+                          Pay with {swapAssetLabel(displayedSwapSource)}
+                          {displayedSwapPath.length > 0 ? ` via ${displayedSwapPath.map(swapAssetLabel).join(" → ")}` : ""}
+                          {" "}· quoted {formatSwapAmount(displayedSwapQuoted)} {swapAssetLabel(displayedSwapSource)}
+                          {" "}· max send {formatSwapAmount(displayedSwapMax)} {swapAssetLabel(displayedSwapSource)}
+                          {" "}· expires {new Date(displayedSwapExpiry * 1000).toLocaleTimeString()}
+                        </p>
+                        {displayedSwapTxHash && (
+                          <p className="escrow-lane__notice" style={{ overflowWrap: "anywhere" }}>
+                            Swap transaction: <span className="tabular-nums" style={{ userSelect: "all" }}>{displayedSwapTxHash}</span>
+                          </p>
+                        )}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      className="button-ghost"
+                      disabled={swapBusy}
+                      onClick={() => void startSwapFlow()}
+                    >
+                      {swapBusy ? "Preparing swap…" : "Pay deposit with another asset"}
+                    </button>
+                    {swapNotice && (
+                      <p className="escrow-lane__notice" aria-live="polite">{swapNotice}</p>
+                    )}
+                    {swapError && (
+                      <p className="escrow-lane__notice" role="alert">{swapError}</p>
+                    )}
+                  </div>
                 )}
                 {canCancelHold && (
                   <button type="button" className="button-ghost" onClick={() => void handleCancelHold()} disabled={cancellingHold}>
@@ -1610,51 +1771,3 @@ function escrowStateLabel(phase: DisplayPhase): string {
 function escrowStateDetail(phase: DisplayPhase): string | undefined {
   return phase === "deployed" ? "Your deposit is not in it yet." : undefined;
 }
-
-/** Issue #133: set the browser title to include the shop name and booking status */
-useEffect(() => {
-  const shopName = hold?.provider.displayName ?? profile.displayName ?? "Pactly";
-  let statusWord = "";
-  switch (phase) {
-    case "idle":
-      statusWord = "Hold the slot";
-      break;
-    case "building-deploy":
-      statusWord = "Building deploy";
-      break;
-    case "confirming-escrow":
-      statusWord = "Awaiting confirmation";
-      break;
-    case "awaiting-deploy-signature":
-      statusWord = "Create your escrow";
-      break;
-    case "submitting-deploy":
-      statusWord = "Deploying";
-      break;
-    case "deploy-failed":
-      statusWord = "Deploy failed";
-      break;
-    case "deployed":
-      statusWord = "Deployed";
-      break;
-    case "building-fund":
-      statusWord = "Building fund";
-      break;
-    case "awaiting-fund-signature":
-      statusWord = "Lock your deposit";
-      break;
-    case "submitting-fund":
-      statusWord = "Funding";
-      break;
-    case "reconciling":
-      statusWord = "Reconciling";
-      break;
-    default:
-      statusWord = "Pactly";
-  }
-  if (hold) {
-    document.title = `${shopName} - ${statusWord}`;
-  } else {
-    document.title = "Pactly";
-  }
-}, [hold, phase, shopName]);

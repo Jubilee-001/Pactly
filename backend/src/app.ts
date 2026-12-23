@@ -59,7 +59,7 @@ import { getProviderProfileById } from "./db/providerProfiles.js";
 import { getSlotById } from "./db/availabilitySlots.js";
 import { listAdminDecisionAudit } from "./db/adminDecisionAudit.js";
 import { getCategoryById, getCategoryBySlug, insertCategory, updateCategoryVisibility } from "./db/categories.js";
-import { RateUnavailableError, getTryRate } from "./services/rate.js";
+import { RateUnavailableError, getTryRateWithMeta } from "./services/rate.js";
 import type { Db } from "./db/client.js";
 import {
   InvalidAvailabilitySlotsError,
@@ -122,12 +122,14 @@ import {
   XdrMismatchError,
   approveAppointment,
   buildBalancePayment,
+  buildBookingSwapPayment,
   cancelHold,
   completeAppointment,
   declineHold,
   fundDeposit,
   getBookingForClient,
   getBookingForClientOrProvider,
+  getBookingSwapOptions,
   getBookingView,
   holdSlot,
   listBookingsForClient,
@@ -142,6 +144,7 @@ import {
   resolveSubmitRole,
   silenceClientReminder,
   submitBalancePayment,
+  submitBookingSwapPayment,
   submitSignedTransaction,
   getProviderDepositWeekTotals,
   type BuildBalancePaymentDeps,
@@ -165,6 +168,14 @@ import { TransactionStatusUnavailableError } from "./escrow/transaction-status.j
 import type { EscrowAdapter } from "./escrow/interface.js";
 import { PaymentFailedError, PaymentUnavailableError } from "./payments/errors.js";
 import type { SubmitPaymentDeps } from "./payments/stellar.js";
+import {
+  NoSwapPathError,
+  SwapOptionNotFoundError,
+  SwapPathUnavailableError,
+  SwapQuoteExpiredError,
+  SwapXdrMismatchError,
+} from "./payments/swap.js";
+import type { SwapPaymentDeps } from "./services/booking.js";
 import { InvalidBreaksError } from "./services/availability.js";
 import {
   InvalidExportRangeError,
@@ -197,7 +208,11 @@ import {
   QuoteMismatchError,
   QuoteStaleError,
   UsdcTrustlineMissingError,
+  Sep12ValidationError,
+  Sep12FieldTooLargeError,
+  Sep12CustomerNotFoundError,
 } from "./anchor/errors.js";
+import { SEP12_BINARY_MAX_BYTES, type Sep12FieldValue } from "./anchor/sep12.js";
 import { fetchIndicativePrice, type Sep38FetchLike } from "./anchor/sep38.js";
 import type { AnchorFetchLike } from "./anchor/http.js";
 import type { UsdcTrustlineDeps } from "./anchor/trustline.js";
@@ -209,19 +224,23 @@ import {
   InvalidCashOutAmountError,
   getCashOut,
   getCashOutBalance,
+  getCashOutKyc,
   listCashOuts,
   pollCashOut,
   startCashOut,
   submitCashOut,
+  submitCashOutKyc,
   type CashOutDeps,
 } from "./services/cashOut.js";
 import {
   SandboxOnlyError,
   beginBookingAnchorAuth,
   completeBookingAnchorAuth,
+  getLocalDepositKyc,
   openLocalDeposit,
   pollLocalDeposit,
   simulateLocalDeposit,
+  submitLocalDepositKyc,
   submitLocalDepositTrustline,
   type ConfirmedQuote,
   type LocalDepositDeps,
@@ -282,7 +301,7 @@ export async function requirePactlyAuth(c: Context<{ Variables: Variables }>, ne
   } catch (error) {
     if (error instanceof PactlyJwtError) {
       // Check if this was specifically an expired token
-      const cause = (error as Error).cause as Error | undefined;
+      const cause = (error as Error).cause as (Error & { code?: string }) | undefined;
       const isExpired = cause && (cause.name === "JWTExpired" || cause.code === "ERR_JWT_EXPIRED");
       
       if (isExpired) {
@@ -395,6 +414,16 @@ export interface CreateAppOptions {
    * send/poll seam -- lets a test exercise `502 PAYMENT_FAILED`/
    * `503 PAYMENT_UNAVAILABLE` without a real RPC endpoint. */
   submitBalancePaymentDeps?: SubmitPaymentDeps;
+  /** Issue #257: overrides the deposit swap routes' Horizon account load,
+   * strict-receive path search, account load for building and submit/poll
+   * seams. Aliases are accepted so callers can pass either a combined object
+   * or build/submit-specific ones. */
+  swapDeps?: SwapPaymentDeps;
+  swapHorizonDeps?: SwapPaymentDeps;
+  buildSwapDeps?: SwapPaymentDeps;
+  buildSwapPaymentDeps?: SwapPaymentDeps;
+  submitSwapDeps?: SwapPaymentDeps;
+  submitSwapPaymentDeps?: SwapPaymentDeps;
   /** Story 2.2: overrides `GET /quote`'s own anchor `fetch` seam (toml
    * discovery, USDC resolution, and the SEP-38 calls) -- lets a test
    * exercise the quote route's success/unavailable/unsupported paths
@@ -436,6 +465,14 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   const escrowAdapter = options.escrowAdapter ?? defaultEscrowAdapter;
   const buildBalancePaymentDeps = options.buildBalancePaymentDeps ?? {};
   const submitBalancePaymentDeps = options.submitBalancePaymentDeps ?? {};
+  const swapPaymentDeps: SwapPaymentDeps = {
+    ...options.swapHorizonDeps,
+    ...options.swapDeps,
+    ...options.buildSwapDeps,
+    ...options.buildSwapPaymentDeps,
+    ...options.submitSwapDeps,
+    ...options.submitSwapPaymentDeps,
+  };
   const quoteFetchImpl = options.quoteFetchImpl;
   const passkeyDeps = options.passkeyDeps ?? {};
   const accountReadyDeps = options.accountReadyDeps ?? {};
@@ -760,8 +797,18 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
    * -- only a cold cache plus a down anchor is a `503`. */
   app.get("/rate", async (c) => {
     try {
-      const rate = await getTryRate({ fetchImpl: rateFetchImpl });
-      return c.json(rate);
+      const result = await getTryRateWithMeta({ fetchImpl: rateFetchImpl, db });
+      const ageSeconds = Math.max(0, Math.floor(result.cache.ageMs / 1000));
+      const freshSeconds = Math.max(0, Math.floor(result.cache.freshTtlMs / 1000));
+      const staleSeconds = Math.max(0, Math.floor(result.cache.maxStaleMs / 1000));
+      c.header("Cache-Control", `public, max-age=${freshSeconds}, stale-while-revalidate=${staleSeconds}`);
+      c.header("Age", String(ageSeconds));
+      c.header("X-Cache-Age", String(ageSeconds));
+      c.header(
+        "X-Cache",
+        result.cache.status === "fresh" ? "HIT" : result.cache.status === "stale" ? "STALE" : "MISS",
+      );
+      return c.json(result.rate);
     } catch (error) {
       if (error instanceof RateUnavailableError) {
         return c.json({ code: "RATE_UNAVAILABLE", message: "We couldn't reach the currency exchange just now." }, 503);
@@ -907,7 +954,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       // confirms is genuinely the anchor's current one. It is still a plain
       // read -- no hold, no booking, no escrow state is touched.
       const refresh = c.req.query("refresh") === "1";
-      const quote = await fetchIndicativePrice({ amount }, { fetchImpl: quoteFetchImpl, forceRefresh: refresh });
+      const quote = await fetchIndicativePrice({ amount }, { fetchImpl: quoteFetchImpl, forceRefresh: refresh, db });
       return c.json(quote);
     } catch (error) {
       if (error instanceof AnchorQuoteUnsupportedError) {
@@ -1063,7 +1110,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       );
     }
     try {
-      const profile = await updateProviderAvailability(db, c.get("walletAddress"), slots);
+      const profile = await updateProviderAvailability(db, c.get("walletAddress"), slots as number[]);
       return c.json(profile);
     } catch (error) {
       if (error instanceof NotAProviderError) {
@@ -1087,10 +1134,12 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         title: text(body?.title),
         bio: text(body?.bio),
         languages: Array.isArray(body?.languages)
-          ? body.languages.filter((l): l is string => typeof l === "string")
+          ? body.languages.filter((l: unknown): l is string => typeof l === "string")
           : [],
         sessionLengthMinutes: int(body?.sessionLengthMinutes),
         location: text(body?.location),
+        noticeText: text(body?.noticeText),
+        noticeEndDate: typeof body?.noticeEndDate === "number" ? body.noticeEndDate : 0,
       });
       return c.json(profile);
     } catch (error) {
@@ -1802,7 +1851,78 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
   // own challenge in their wallet; the JWT never leaves this backend.
   // ---------------------------------------------------------------------
 
+  function sep12ErrorResponse(error: unknown) {
+    if (error instanceof Sep12ValidationError) {
+      return { status: 400 as const, body: { code: "INVALID_KYC_FIELDS", message: error.message, details: { issues: error.issues } } };
+    }
+    if (error instanceof Sep12FieldTooLargeError) {
+      return {
+        status: 413 as const,
+        body: { code: "KYC_FILE_TOO_LARGE", message: error.message, details: { field: error.field, maxBytes: error.maxBytes } },
+      };
+    }
+    if (error instanceof Sep12CustomerNotFoundError) {
+      return { status: 404 as const, body: { code: "KYC_NOT_FOUND", message: "Start the identity check first." } };
+    }
+    return undefined;
+  }
+
+  async function parseSep12FieldsRequest(
+    c: Context<{ Variables: Variables }>,
+  ): Promise<Record<string, Sep12FieldValue>> {
+    const contentType = c.req.header("content-type") ?? "";
+    if (contentType.includes("multipart/form-data")) {
+      const contentLength = Number(c.req.header("content-length") ?? "0");
+      if (Number.isFinite(contentLength) && contentLength > SEP12_BINARY_MAX_BYTES + 128 * 1024) {
+        throw new Sep12FieldTooLargeError("upload", SEP12_BINARY_MAX_BYTES);
+      }
+      const form = await c.req.formData().catch(() => undefined);
+      if (!form) {
+        throw new Sep12ValidationError([{ field: "fields", message: "Enter the information requested." }]);
+      }
+      const fields: Record<string, Sep12FieldValue> = {};
+      for (const [key, value] of form.entries()) {
+        if (key === "account" || key === "customer_id") continue;
+        if (typeof value === "string") {
+          fields[key] = value;
+        } else {
+          if (value.size > SEP12_BINARY_MAX_BYTES) {
+            throw new Sep12FieldTooLargeError(key, SEP12_BINARY_MAX_BYTES);
+          }
+          fields[key] = value;
+        }
+      }
+      return fields;
+    }
+    const body = await c.req.json().catch(() => undefined);
+    const raw = (body as { fields?: unknown } | undefined)?.fields ?? body;
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      throw new Sep12ValidationError([{ field: "fields", message: "Enter the information requested." }]);
+    }
+    const fields: Record<string, Sep12FieldValue> = {};
+    for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+      if (key === "account" || key === "customer_id") continue;
+      if (typeof value === "string") {
+        fields[key] = value;
+      } else if (typeof value === "object" && value !== null && typeof (value as { base64?: unknown }).base64 === "string") {
+        const encoded = value as { base64: string; filename?: string; contentType?: string };
+        fields[key] = {
+          bytes: new Uint8Array(Buffer.from(encoded.base64, "base64")),
+          filename: encoded.filename,
+          contentType: encoded.contentType,
+        };
+      } else {
+        // Non-string scalar/object values fail the per-field type validation
+        // with a 400 rather than being coerced silently.
+        fields[key] = value as Sep12FieldValue;
+      }
+    }
+    return fields;
+  }
+
   function localDepositErrorResponse(error: unknown, c: Context<{ Variables: Variables }>) {
+    const sep12Error = sep12ErrorResponse(error);
+    if (sep12Error) return c.json(sep12Error.body, sep12Error.status);
     if (error instanceof BookingNotFoundError) {
       return c.json({ code: "BOOKING_NOT_FOUND", message: error.message }, 404);
     }
@@ -2110,6 +2230,50 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
   });
 
+  // ---------------------------------------------------------------------
+  // Issue #258: dynamic SEP-12 identity field collection for a held
+  // booking's local-currency deposit. GET returns only status + field
+  // metadata (never values); POST validates locally, relays multipart or
+  // JSON field values to the anchor, stores only status/timestamp, and
+  // automatically resumes the deposit once accepted.
+  // ---------------------------------------------------------------------
+
+  async function handleGetBookingKyc(c: Context<{ Variables: Variables }>) {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    try {
+      return c.json(await getLocalDepositKyc(db, bookingId, c.get("walletAddress"), localDepositDeps));
+    } catch (error) {
+      const mapped = localDepositErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  }
+
+  async function handleSubmitBookingKyc(c: Context<{ Variables: Variables }>) {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    try {
+      const fields = await parseSep12FieldsRequest(c);
+      return c.json(await submitLocalDepositKyc(db, bookingId, c.get("walletAddress"), fields, localDepositDeps));
+    } catch (error) {
+      const mapped = localDepositErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  }
+
+  app.get("/bookings/:id/kyc", requirePactlyAuth, handleGetBookingKyc);
+  app.get("/bookings/:id/deposit/kyc", requirePactlyAuth, handleGetBookingKyc);
+  app.get("/bookings/:id/deposit/local/kyc", requirePactlyAuth, handleGetBookingKyc);
+  app.post("/bookings/:id/kyc", requirePactlyAuth, handleSubmitBookingKyc);
+  app.post("/bookings/:id/deposit/kyc", requirePactlyAuth, handleSubmitBookingKyc);
+  app.post("/bookings/:id/deposit/local/kyc", requirePactlyAuth, handleSubmitBookingKyc);
+
   /** The provider panel's "Bookings" view: every booking against the
    * caller's own provider profile, ordered by appointment date. A wallet
    * with no provider profile gets the same `404 NOT_A_PROVIDER` every other
@@ -2138,6 +2302,8 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
   // ---------------------------------------------------------------------
 
   function cashOutErrorResponse(error: unknown, c: Context<{ Variables: Variables }>) {
+    const sep12Error = sep12ErrorResponse(error);
+    if (sep12Error) return c.json(sep12Error.body, sep12Error.status);
     if (error instanceof NotAProviderError) {
       return c.json({ code: "NOT_A_PROVIDER", message: error.message }, 404);
     }
@@ -2285,6 +2451,43 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       throw error;
     }
   });
+
+  // ---------------------------------------------------------------------
+  // Issue #258: dynamic SEP-12 identity field collection for provider
+  // cash-outs. GET returns status + outstanding fields; POST submits
+  // validated values and resumes a pending cash-out automatically once
+  // accepted (returning its unsigned payment XDR).
+  // ---------------------------------------------------------------------
+
+  async function handleGetProviderKyc(c: Context<{ Variables: Variables }>) {
+    const id = c.req.param("id");
+    try {
+      return c.json(await getCashOutKyc(db, c.get("walletAddress"), id, cashOutDeps));
+    } catch (error) {
+      const mapped = cashOutErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  }
+
+  async function handleSubmitProviderKyc(c: Context<{ Variables: Variables }>) {
+    const id = c.req.param("id");
+    try {
+      const fields = await parseSep12FieldsRequest(c);
+      return c.json(await submitCashOutKyc(db, c.get("walletAddress"), fields, id, cashOutDeps));
+    } catch (error) {
+      const mapped = cashOutErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  }
+
+  app.get("/me/provider/kyc", requirePactlyAuth, handleGetProviderKyc);
+  app.get("/me/provider/cash-out/kyc", requirePactlyAuth, handleGetProviderKyc);
+  app.get("/me/provider/cash-out/:id/kyc", requirePactlyAuth, handleGetProviderKyc);
+  app.post("/me/provider/kyc", requirePactlyAuth, handleSubmitProviderKyc);
+  app.post("/me/provider/cash-out/kyc", requirePactlyAuth, handleSubmitProviderKyc);
+  app.post("/me/provider/cash-out/:id/kyc", requirePactlyAuth, handleSubmitProviderKyc);
 
   // ---------------------------------------------------------------------
   // Story 3.6: appointment completion, release and resolution. Every
@@ -2778,6 +2981,134 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       throw error;
     }
   });
+
+  // ---------------------------------------------------------------------
+  // Issue #257: covering the missing deposit USDC by swapping another asset
+  // through a strict-receive path payment from the client's account to
+  // itself. Reads/options are plain auth; the unsigned build requires a
+  // fresh passkey confirmation; submit relays the signed envelope through
+  // the same pipeline as a balance payment and re-checks the path first.
+  // ---------------------------------------------------------------------
+
+  async function handleSwapOptions(c: Context<{ Variables: Variables }>) {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    try {
+      const result = await getBookingSwapOptions(db, bookingId, c.get("walletAddress"), swapPaymentDeps);
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof BookingNotFoundError) {
+        return c.json({ code: "BOOKING_NOT_FOUND", message: error.message }, 404);
+      }
+      if (error instanceof BookingEscrowStateError) {
+        return c.json({ code: "BOOKING_STATE", message: error.message }, 409);
+      }
+      if (error instanceof PaymentFailedError || error instanceof PaymentUnavailableError) {
+        const response = paymentErrorResponse(error);
+        return c.json({ code: response.code, message: response.message }, response.status);
+      }
+      throw error;
+    }
+  }
+
+  async function handleSwapPay(c: Context<{ Variables: Variables }>) {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    try {
+      const result = await buildBookingSwapPayment(
+        db,
+        bookingId,
+        c.get("walletAddress"),
+        {
+          sourceAsset: body?.sourceAsset,
+          assetCode: typeof body?.assetCode === "string" ? body.assetCode : undefined,
+          assetIssuer: typeof body?.assetIssuer === "string" ? body.assetIssuer : undefined,
+          slippageBps: typeof body?.slippageBps === "number" ? body.slippageBps : undefined,
+        },
+        swapPaymentDeps,
+      );
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof BookingNotFoundError) {
+        return c.json({ code: "BOOKING_NOT_FOUND", message: error.message }, 404);
+      }
+      if (error instanceof BookingHoldExpiredError) {
+        return c.json({ code: "HOLD_EXPIRED", message: error.message }, 409);
+      }
+      if (error instanceof BookingEscrowStateError) {
+        return c.json({ code: "BOOKING_STATE", message: error.message }, 409);
+      }
+      if (error instanceof NoSwapPathError) {
+        return c.json({ code: "SWAP_UNAVAILABLE", message: error.message, requote: true }, 409);
+      }
+      if (error instanceof SwapOptionNotFoundError) {
+        return c.json({ code: "SWAP_OPTION_UNAVAILABLE", message: error.message, requote: true }, 409);
+      }
+      if (error instanceof TypeError) {
+        return c.json({ code: "invalid_request", message: error.message }, 400);
+      }
+      if (error instanceof PaymentFailedError || error instanceof PaymentUnavailableError) {
+        const response = paymentErrorResponse(error);
+        return c.json({ code: response.code, message: response.message }, response.status);
+      }
+      throw error;
+    }
+  }
+
+  async function handleSwapSubmit(c: Context<{ Variables: Variables }>) {
+    const bookingId = c.req.param("id");
+    if (!bookingId) {
+      return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
+    }
+    try {
+      await getBookingForClient(db, bookingId, c.get("walletAddress"));
+      const body = await c.req.json().catch(() => undefined);
+      const signedXdr = typeof body?.signedXdr === "string" ? body.signedXdr : undefined;
+      if (!signedXdr) {
+        return c.json({ code: "invalid_request", message: "signedXdr is required." }, 400);
+      }
+      const result = await submitBookingSwapPayment(db, bookingId, c.get("walletAddress"), signedXdr, swapPaymentDeps);
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof BookingNotFoundError) {
+        return c.json({ code: "BOOKING_NOT_FOUND", message: error.message }, 404);
+      }
+      if (error instanceof SwapXdrMismatchError) {
+        return c.json({ code: "XDR_MISMATCH", message: error.message }, 409);
+      }
+      if (error instanceof SwapQuoteExpiredError) {
+        return c.json({ code: "SWAP_QUOTE_EXPIRED", message: error.message, requote: true }, 409);
+      }
+      if (error instanceof SwapPathUnavailableError) {
+        return c.json({ code: "SWAP_PATH_UNAVAILABLE", message: error.message, requote: true }, 409);
+      }
+      if (error instanceof BookingEscrowStateError) {
+        return c.json({ code: "BOOKING_STATE", message: error.message }, 409);
+      }
+      if (error instanceof BookingHoldExpiredError) {
+        return c.json({ code: "HOLD_EXPIRED", message: error.message }, 409);
+      }
+      if (error instanceof PaymentFailedError || error instanceof PaymentUnavailableError) {
+        const response = paymentErrorResponse(error);
+        return c.json({ code: response.code, message: response.message }, response.status);
+      }
+      throw error;
+    }
+  }
+
+  app.get("/bookings/:id/deposit/swap", requirePactlyAuth, handleSwapOptions);
+  app.get("/bookings/:id/deposit/swap/options", requirePactlyAuth, handleSwapOptions);
+  app.get("/bookings/:id/swap/options", requirePactlyAuth, handleSwapOptions);
+  app.post("/bookings/:id/deposit/swap/pay", requirePactlyAuth, requireFreshAssertion, handleSwapPay);
+  app.post("/bookings/:id/deposit/swap/quote", requirePactlyAuth, requireFreshAssertion, handleSwapPay);
+  app.post("/bookings/:id/swap/pay", requirePactlyAuth, requireFreshAssertion, handleSwapPay);
+  app.post("/bookings/:id/deposit/swap/submit", requirePactlyAuth, handleSwapSubmit);
+  app.post("/bookings/:id/swap/submit", requirePactlyAuth, handleSwapSubmit);
 
   /** Issue #147: the booking's own client changes their intake answers while
    * the booking is still a hold. Body: `{ answers: { [questionId]: string } }`.

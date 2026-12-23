@@ -20,7 +20,8 @@ import { getCursor, setCursor } from "../src/db/cursor.js";
 import { getProcessedEvent, insertProcessedEventIfNew } from "../src/db/processedEvents.js";
 import * as schema from "../src/db/schema.js";
 import { providerApplications, reviews } from "../src/db/schema.js";
-import { runMigrations } from "../src/db/migrations.js";
+import { getSchemaVersion, LATEST_SCHEMA_VERSION, MigrationError, runMigrations, SchemaVersionError, type Migration } from "../src/db/migrations.js";
+import { getTableConfig, type SQLiteTable } from "drizzle-orm/sqlite-core";
 import { processEvent } from "../src/chain/event-worker.js";
 import { closeDatabase, fakeChainEvent, openTestDatabase, randomBookingId, seedBooking, seedCategory } from "./helpers.js";
 
@@ -618,5 +619,198 @@ test("escrow_dispute_openings round-trips through the Drizzle schema, including 
     assert.equal(rows[0]?.openedByWallet, "GOPENERWALLET");
   } finally {
     closeDatabase(result);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Issue #260: versioned, ordered, transactional migrations
+// ---------------------------------------------------------------------------
+
+function normalizeDefault(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "boolean") return value ? "1" : "0";
+  const text = String(value);
+  return text.startsWith("'") && text.endsWith("'") ? text.slice(1, -1) : text;
+}
+
+test("runMigrations applies every pending migration and persists the latest version on a fresh database", () => {
+  const sqlite = new Database(":memory:");
+  try {
+    assert.equal(getSchemaVersion(sqlite), 0);
+    const applied = runMigrations(sqlite);
+    assert.equal(applied, LATEST_SCHEMA_VERSION);
+    assert.equal(getSchemaVersion(sqlite), LATEST_SCHEMA_VERSION);
+    assert.equal(sqlite.pragma("user_version", { simple: true }), LATEST_SCHEMA_VERSION);
+    const versions = (sqlite.prepare("SELECT version FROM schema_migrations ORDER BY version").all() as Array<{ version: number }>).map(
+      (row) => row.version,
+    );
+    assert.deepEqual(versions, Array.from({ length: LATEST_SCHEMA_VERSION }, (_, index) => index + 1));
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("runMigrations stamps an existing baseline database without replaying baseline DDL and preserves its rows", () => {
+  const sqlite = new Database(":memory:");
+  try {
+    runMigrations(sqlite);
+    const categoryId = randomUUID();
+    sqlite.prepare("INSERT INTO categories (id, name, slug) VALUES (?, 'Existing', ?)").run(categoryId, `existing-${categoryId}`);
+    sqlite.exec("DROP TABLE schema_migrations");
+    sqlite.pragma("user_version = 0");
+
+    const applied: string[] = [];
+    const migrations: Migration[] = [
+      {
+        version: 1,
+        name: "baseline",
+        up: () => {
+          throw new Error("baseline DDL must not replay against an existing baseline database");
+        },
+      },
+      { version: 2, name: "noop_after_stamp", up: () => applied.push("2") },
+    ];
+    assert.equal(runMigrations(sqlite, { migrations }), 2);
+    assert.equal(getSchemaVersion(sqlite), 2);
+    assert.deepEqual(applied, ["2"]);
+    const row = sqlite.prepare("SELECT name FROM categories WHERE id = ?").get(categoryId) as { name: string } | undefined;
+    assert.equal(row?.name, "Existing");
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("runMigrations rolls back a failed migration to the prior version, including its data changes", () => {
+  const sqlite = new Database(":memory:");
+  try {
+    const migrations: Migration[] = [
+      {
+        version: 1,
+        name: "create_widgets",
+        up(db) {
+          db.exec("CREATE TABLE widgets (id TEXT PRIMARY KEY, name TEXT NOT NULL)");
+          db.exec("INSERT INTO widgets (id, name) VALUES ('w1', 'one')");
+        },
+      },
+      {
+        version: 2,
+        name: "failing_change",
+        up(db) {
+          db.exec("CREATE TABLE half_applied (id TEXT PRIMARY KEY)");
+          db.exec("UPDATE widgets SET name = 'changed' WHERE id = 'w1'");
+          db.exec("INSERT INTO widgets (id, name) VALUES ('w2', 'two')");
+          throw new Error("boom");
+        },
+      },
+    ];
+    assert.throws(
+      () => runMigrations(sqlite, { migrations }),
+      (error: unknown) => error instanceof MigrationError && error.version === 2 && /rolled back/.test(error.message),
+    );
+    assert.equal(getSchemaVersion(sqlite), 1);
+    const widgets = sqlite.prepare("SELECT id, name FROM widgets ORDER BY id").all() as Array<{ id: string; name: string }>;
+    assert.deepEqual(widgets, [{ id: "w1", name: "one" }]);
+    const half = sqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'half_applied'").all();
+    assert.equal(half.length, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("runMigrations refuses to open a database newer than the code supports", () => {
+  const sqlite = new Database(":memory:");
+  try {
+    runMigrations(sqlite);
+    sqlite
+      .prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, 'from_future', ?)")
+      .run(LATEST_SCHEMA_VERSION + 1, Date.now());
+    assert.throws(
+      () => runMigrations(sqlite),
+      (error: unknown) =>
+        error instanceof SchemaVersionError &&
+        error.databaseVersion === LATEST_SCHEMA_VERSION + 1 &&
+        error.supportedVersion === LATEST_SCHEMA_VERSION,
+    );
+    assert.equal(getSchemaVersion(sqlite), LATEST_SCHEMA_VERSION + 1);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("concurrent opens of one database file converge on the latest version", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "pactly-migrations-"));
+  const path = join(dir, "concurrent.db");
+  const first = new Database(path);
+  const second = new Database(path);
+  try {
+    first.pragma("busy_timeout = 5000");
+    second.pragma("busy_timeout = 5000");
+    assert.equal(runMigrations(first), LATEST_SCHEMA_VERSION);
+    assert.equal(runMigrations(second), LATEST_SCHEMA_VERSION);
+    assert.equal(getSchemaVersion(second), LATEST_SCHEMA_VERSION);
+    const rows = second.prepare("SELECT COUNT(*) AS n FROM schema_migrations").get() as { n: number };
+    assert.equal(rows.n, LATEST_SCHEMA_VERSION);
+  } finally {
+    first.close();
+    second.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the migrated schema matches schema.ts tables, columns, nullability and defaults", () => {
+  const sqlite = new Database(":memory:");
+  try {
+    runMigrations(sqlite);
+    const schemaTables = new Map<string, ReturnType<typeof getTableConfig>>();
+    for (const value of Object.values(schema)) {
+      try {
+        const config = getTableConfig(value as SQLiteTable);
+        schemaTables.set(config.name, config);
+      } catch {
+        // schema.ts also exports non-table helpers/constants.
+      }
+    }
+    const dbTables = (
+      sqlite
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations' ORDER BY name")
+        .all() as Array<{ name: string }>
+    ).map((row) => row.name);
+    assert.deepEqual(dbTables, [...schemaTables.keys()].sort());
+
+    for (const [name, config] of schemaTables) {
+      const dbColumns = sqlite.prepare(`PRAGMA table_info("${name}")`).all() as Array<{
+        name: string;
+        notnull: number;
+        dflt_value: string | null;
+      }>;
+      assert.deepEqual(
+        dbColumns.map((column) => column.name).sort(),
+        config.columns.map((column) => column.name).sort(),
+        `${name} columns must match schema.ts`,
+      );
+      for (const column of config.columns) {
+        const dbColumn = dbColumns.find((candidate) => candidate.name === column.name);
+        assert.ok(dbColumn, `${name}.${column.name} must exist`);
+        assert.equal(Boolean(dbColumn.notnull), column.notNull, `${name}.${column.name} nullability must match schema.ts`);
+        const schemaHasDefault = column.hasDefault && !(column.primary && column.default === undefined);
+        assert.equal(
+          dbColumn.dflt_value !== null,
+          schemaHasDefault,
+          `${name}.${column.name} default presence must match schema.ts`,
+        );
+        if (schemaHasDefault) {
+          assert.equal(
+            normalizeDefault(dbColumn.dflt_value),
+            normalizeDefault(column.default),
+            `${name}.${column.name} default value must match schema.ts`,
+          );
+        }
+      }
+    }
+  } finally {
+    sqlite.close();
   }
 });

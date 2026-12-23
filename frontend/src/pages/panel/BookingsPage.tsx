@@ -77,6 +77,7 @@ function canDeclineHold(booking: ProviderBookingListItem): boolean {
  */
 export function BookingsPage() {
   const [session, setSession] = useState<Session | undefined>(() => getSession());
+  const [error, setError] = useState<string | undefined>(undefined);
 
   const bookingsQuery = useProviderBookings(session);
   const ownProfileQuery = useOwnProviderProfile(session);
@@ -97,6 +98,7 @@ export function BookingsPage() {
           title="Bookings"
           lede="Sign in to see your incoming bookings."
         />
+        {error && <p className="form-error" role="alert">{error}</p>}
         <SignInPanel onSignedIn={setSession} onRateLimited={(waitMs) => setError(`Too many failed sign-in attempts. Please wait ${Math.ceil(waitMs / 1000)} second${Math.ceil(waitMs / 1000) !== 1 ? "s" : ""} before trying again.`)} />
       </div>
     );
@@ -288,6 +290,7 @@ export function BookingsPage() {
                         disputeDeadline={booking.disputeDeadline}
                         cancelDeadline={booking.cancelDeadline}
                         serverTime={booking.serverTime}
+                        arrivedAt={booking.arrivedAt ?? null}
                         session={session}
                         receivingAddress={booking.receivingAddress}
                         onActionSubmitted={() => bookingsQuery.refetch()}

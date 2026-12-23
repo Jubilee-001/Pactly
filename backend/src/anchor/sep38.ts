@@ -29,6 +29,9 @@
  *    difference below what anyone can see.
  */
 import { config } from "../config.js";
+import { anchorCacheKey, ensureAnchorCacheScope } from "../cache/anchor-scope.js";
+import { resetCacheStoresForTests } from "../cache/store.js";
+import { db as defaultDb, type Db } from "../db/client.js";
 import { AnchorQuoteUnavailableError, AnchorQuoteUnsupportedError } from "./errors.js";
 import { discoverAnchorSepEndpoints } from "./stellar-toml.js";
 import { resolveUsdcAsset } from "./usdc.js";
@@ -124,10 +127,32 @@ interface AnchorQuoteConfig {
   decimals: number;
 }
 
-let cachedConfig: AnchorQuoteConfig | undefined;
+export const SEP38_CONFIG_CACHE_TTL_MS = 5 * 60_000;
+export const SEP38_CONFIG_CACHE_MAX_STALE_MS = 24 * 60 * 60 * 1000;
 
 interface Sep38InfoAsset {
   asset?: unknown;
+}
+
+function isValidQuoteConfig(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const configValue = value as Partial<AnchorQuoteConfig>;
+  return (
+    typeof configValue.quoteServer === "string" &&
+    configValue.quoteServer.trim() !== "" &&
+    typeof configValue.sellAsset === "string" &&
+    configValue.sellAsset.trim() !== "" &&
+    typeof configValue.buyAsset === "string" &&
+    configValue.buyAsset.trim() !== "" &&
+    typeof configValue.assetCode === "string" &&
+    configValue.assetCode.trim() !== "" &&
+    typeof configValue.currency === "string" &&
+    configValue.currency.trim() !== "" &&
+    typeof configValue.decimals === "number" &&
+    Number.isInteger(configValue.decimals) &&
+    configValue.decimals >= 0 &&
+    configValue.decimals <= SMALLEST_UNIT_DECIMALS
+  );
 }
 
 /** Resolves and caches the anchor's SEP-38 support: its quote server, the
@@ -136,84 +161,103 @@ interface Sep38InfoAsset {
  * reached or its `stellar.toml`/`sep38/info` do not parse, and
  * {@link AnchorQuoteUnsupportedError} if the anchor simply does not offer
  * this pair. */
-async function resolveQuoteConfig(fetchImpl: Sep38FetchLike, forceRefresh: boolean): Promise<AnchorQuoteConfig> {
-  if (cachedConfig && !forceRefresh) {
-    return cachedConfig;
-  }
-
+async function resolveQuoteConfig(
+  fetchImpl: Sep38FetchLike,
+  forceRefresh: boolean,
+  options: { db?: Db; now?: () => number } = {},
+): Promise<AnchorQuoteConfig> {
+  const db = options.db ?? defaultDb;
   const homeDomain = config.anchorHomeDomain;
-  let endpoints;
-  let usdc;
-  try {
-    [endpoints, usdc] = await Promise.all([
-      discoverAnchorSepEndpoints(homeDomain, fetchImpl),
-      resolveUsdcAsset({ fetchImpl, forceRefresh }),
-    ]);
-  } catch (cause) {
-    const reason = cause instanceof Error ? cause.message : String(cause);
-    throw new AnchorQuoteUnavailableError(`Could not resolve ${homeDomain}'s SEP-38 support: ${reason}`);
-  }
-  if (!endpoints.quoteServer) {
-    throw new AnchorQuoteUnavailableError(`${homeDomain}'s stellar.toml does not declare ANCHOR_QUOTE_SERVER`);
-  }
-  const sellAsset = `stellar:${usdc.code}:${usdc.issuer}`;
+  const { store } = await ensureAnchorCacheScope(db, homeDomain);
+  const result = await store.getOrFetch<AnchorQuoteConfig>({
+    key: anchorCacheKey(homeDomain, "sep38-config"),
+    freshTtlMs: SEP38_CONFIG_CACHE_TTL_MS,
+    maxStaleMs: SEP38_CONFIG_CACHE_MAX_STALE_MS,
+    now: options.now,
+    forceRefresh,
+    validate: isValidQuoteConfig,
+    fetcher: async () => {
+      let endpoints;
+      let usdc;
+      try {
+        [endpoints, usdc] = await Promise.all([
+          discoverAnchorSepEndpoints(homeDomain, fetchImpl, { db, now: options.now, forceRefresh }),
+          resolveUsdcAsset({ fetchImpl, forceRefresh, db, now: options.now }),
+        ]);
+      } catch (cause) {
+        const reason = cause instanceof Error ? cause.message : String(cause);
+        throw new AnchorQuoteUnavailableError(`Could not resolve ${homeDomain}'s SEP-38 support: ${reason}`);
+      }
+      if (!endpoints.quoteServer) {
+        throw new AnchorQuoteUnavailableError(`${homeDomain}'s stellar.toml does not declare ANCHOR_QUOTE_SERVER`);
+      }
+      const sellAsset = `stellar:${usdc.code}:${usdc.issuer}`;
 
-  let infoResponse: Pick<Response, "ok" | "status" | "json" | "text">;
-  try {
-    infoResponse = await fetchImpl(`${endpoints.quoteServer}/info`);
-  } catch (cause) {
-    const reason = cause instanceof Error ? cause.message : String(cause);
-    throw new AnchorQuoteUnavailableError(`Could not reach ${homeDomain}'s SEP-38 info endpoint: ${reason}`);
-  }
-  if (!infoResponse.ok) {
-    const reason = await anchorReasonFromResponse(infoResponse);
-    throw new AnchorQuoteUnavailableError(
-      `${homeDomain} refused the SEP-38 info request (HTTP ${infoResponse.status})${reason ? `: ${reason}` : ""}`,
-    );
-  }
-  const infoBody = await tryReadJson(infoResponse);
-  const assets =
-    typeof infoBody === "object" && infoBody !== null && Array.isArray((infoBody as { assets?: unknown }).assets)
-      ? ((infoBody as { assets: Sep38InfoAsset[] }).assets ?? [])
-      : undefined;
-  if (!assets) {
-    throw new AnchorQuoteUnavailableError(`${homeDomain}'s SEP-38 info response did not include an assets list`);
-  }
-  const sellSupported = assets.some((entry) => entry.asset === sellAsset);
-  if (!sellSupported) {
-    throw new AnchorQuoteUnsupportedError(`${homeDomain}'s SEP-38 does not offer ${sellAsset}`);
-  }
-  const fiatEntry = assets.find(
-    (entry) => typeof entry.asset === "string" && entry.asset.startsWith("iso4217:") && entry.asset !== sellAsset,
-  );
-  if (!fiatEntry || typeof fiatEntry.asset !== "string") {
-    throw new AnchorQuoteUnsupportedError(`${homeDomain}'s SEP-38 does not advertise a fiat currency alongside ${sellAsset}`);
-  }
-  const buyAsset = fiatEntry.asset;
-  const currency = buyAsset.slice("iso4217:".length);
-  if (!currency) {
-    throw new AnchorQuoteUnsupportedError(`${homeDomain}'s SEP-38 advertised a fiat asset with no currency code: "${buyAsset}"`);
-  }
-  const currencyEntry = endpoints.currencies.find((entry) => entry.code === currency);
-  const configuredDecimals = currencyEntry?.displayDecimals;
-  if (
-    configuredDecimals !== undefined &&
-    (configuredDecimals < 0 || configuredDecimals > SMALLEST_UNIT_DECIMALS)
-  ) {
-    throw new AnchorQuoteUnavailableError(
-      `${homeDomain}'s ${currency} display_decimals configuration is invalid`,
-    );
-  }
-  const decimals = configuredDecimals ?? DEFAULT_FIAT_DECIMALS;
+      let infoResponse: Pick<Response, "ok" | "status" | "json" | "text">;
+      try {
+        infoResponse = await fetchImpl(`${endpoints.quoteServer}/info`);
+      } catch (cause) {
+        const reason = cause instanceof Error ? cause.message : String(cause);
+        throw new AnchorQuoteUnavailableError(`Could not reach ${homeDomain}'s SEP-38 info endpoint: ${reason}`);
+      }
+      if (!infoResponse.ok) {
+        const reason = await anchorReasonFromResponse(infoResponse);
+        throw new AnchorQuoteUnavailableError(
+          `${homeDomain} refused the SEP-38 info request (HTTP ${infoResponse.status})${reason ? `: ${reason}` : ""}`,
+        );
+      }
+      const infoBody = await tryReadJson(infoResponse);
+      const assets =
+        typeof infoBody === "object" && infoBody !== null && Array.isArray((infoBody as { assets?: unknown }).assets)
+          ? ((infoBody as { assets: Sep38InfoAsset[] }).assets ?? [])
+          : undefined;
+      if (!assets) {
+        throw new AnchorQuoteUnavailableError(`${homeDomain}'s SEP-38 info response did not include an assets list`);
+      }
+      const sellSupported = assets.some((entry) => entry.asset === sellAsset);
+      if (!sellSupported) {
+        throw new AnchorQuoteUnsupportedError(`${homeDomain}'s SEP-38 does not offer ${sellAsset}`);
+      }
+      const fiatEntry = assets.find(
+        (entry) => typeof entry.asset === "string" && entry.asset.startsWith("iso4217:") && entry.asset !== sellAsset,
+      );
+      if (!fiatEntry || typeof fiatEntry.asset !== "string") {
+        throw new AnchorQuoteUnsupportedError(`${homeDomain}'s SEP-38 does not advertise a fiat currency alongside ${sellAsset}`);
+      }
+      const buyAsset = fiatEntry.asset;
+      const currency = buyAsset.slice("iso4217:".length);
+      if (!currency) {
+        throw new AnchorQuoteUnsupportedError(`${homeDomain}'s SEP-38 advertised a fiat asset with no currency code: "${buyAsset}"`);
+      }
+      const currencyEntry = endpoints.currencies.find((entry) => entry.code === currency);
+      const configuredDecimals = currencyEntry?.displayDecimals;
+      if (
+        configuredDecimals !== undefined &&
+        (configuredDecimals < 0 || configuredDecimals > SMALLEST_UNIT_DECIMALS)
+      ) {
+        throw new AnchorQuoteUnavailableError(
+          `${homeDomain}'s ${currency} display_decimals configuration is invalid`,
+        );
+      }
+      const decimals = configuredDecimals ?? DEFAULT_FIAT_DECIMALS;
 
-  cachedConfig = { quoteServer: endpoints.quoteServer, sellAsset, buyAsset, assetCode: usdc.code, currency, decimals };
-  return cachedConfig;
+      return {
+        quoteServer: endpoints.quoteServer,
+        sellAsset,
+        buyAsset,
+        assetCode: usdc.code,
+        currency,
+        decimals,
+      };
+    },
+  });
+  return result.value;
 }
 
 /** Test-only: clears both the config and price caches so each test starts
  * fresh. */
 export function resetSep38CacheForTests(): void {
-  cachedConfig = undefined;
+  resetCacheStoresForTests([{ contains: ":sep38-config" }]);
   priceCache.clear();
 }
 
@@ -303,8 +347,14 @@ export interface FetchIndicativePriceOptions {
    * the cache TTL and the returned `quotedAt`. */
   now?: () => number;
   /** Bypasses (and, on success, refreshes) both caches -- a test's own
-   * concern; the real caller never sets this. */
+   * concern; the real caller never sets this. Firm quotes never use this
+   * indicative price cache. */
   forceRefresh?: boolean;
+  /** Reads a fresh indicative price against the cached anchor discovery
+   * without forcing discovery itself to refetch (used by the rate cache). */
+  bypassPriceCache?: boolean;
+  /** Database whose cache table backs anchor discovery. */
+  db?: Db;
 }
 
 export interface IndicativePrice {
@@ -351,12 +401,15 @@ export async function fetchIndicativePrice(
   const nowMs = options.now ? options.now() : Date.now();
   const amountUnits = BigInt(amount);
 
-  const cfg = await resolveQuoteConfig(fetchImpl, options.forceRefresh ?? false);
+  const cfg = await resolveQuoteConfig(fetchImpl, options.forceRefresh ?? false, {
+    db: options.db,
+    now: options.now,
+  });
 
   const cacheRoundingUnit = 10n ** BigInt(SMALLEST_UNIT_DECIMALS - cfg.decimals);
   const roundedAmount = (amountUnits / cacheRoundingUnit) * cacheRoundingUnit;
   const cacheKey = `${cfg.sellAsset}|${cfg.buyAsset}|${roundedAmount.toString()}`;
-  const cached = options.forceRefresh ? undefined : priceCache.get(cacheKey);
+  const cached = options.forceRefresh || options.bypassPriceCache ? undefined : priceCache.get(cacheKey);
   if (cached && nowMs - cached.quotedAtMs < Math.min(PRICE_CACHE_TTL_MS, cached.maxAgeSeconds * 1000)) {
     const quotedAt = Math.floor(cached.quotedAtMs / 1000);
     return {

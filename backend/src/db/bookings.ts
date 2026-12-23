@@ -817,6 +817,62 @@ export async function setBalancePaymentBuiltHash(db: Db, id: string, hash: strin
   await db.update(bookings).set({ balancePaymentBuiltHash: hash }).where(eq(bookings.id, id));
 }
 
+/** Issue #257: persists the quoted strict-receive path payment on the booking. */
+export interface SwapQuoteSnapshot {
+  sourceAsset: string;
+  path: string;
+  quotedSendAmount: string;
+  maxSendAmount: string;
+  missingAmount: string;
+  expiresAt: number;
+  builtHash: string;
+}
+
+export async function setSwapQuote(db: Db, id: string, snapshot: SwapQuoteSnapshot): Promise<void> {
+  await db
+    .update(bookings)
+    .set({
+      swapSourceAsset: snapshot.sourceAsset,
+      swapQuotedPath: snapshot.path,
+      swapQuotedSendAmount: snapshot.quotedSendAmount,
+      swapMaxSendAmount: snapshot.maxSendAmount,
+      swapMissingAmount: snapshot.missingAmount,
+      swapQuoteExpiresAt: snapshot.expiresAt,
+      swapBuiltHash: snapshot.builtHash,
+      swapTxHash: null,
+      swapCompletedAt: null,
+    })
+    .where(eq(bookings.id, id));
+}
+
+/** Issue #258: stores only the SEP-12 customer status and timestamp. */
+export async function setBookingKycStatus(
+  db: Db,
+  id: string,
+  status: string,
+  updatedAt: number,
+): Promise<void> {
+  await db
+    .update(bookings)
+    .set({ kycStatus: status, kycStatusUpdatedAt: updatedAt })
+    .where(eq(bookings.id, id));
+}
+
+export async function setSwapBuiltHash(db: Db, id: string, hash: string): Promise<void> {
+  await db.update(bookings).set({ swapBuiltHash: hash }).where(eq(bookings.id, id));
+}
+
+export async function clearSwapBuiltHash(db: Db, id: string): Promise<void> {
+  await db.update(bookings).set({ swapBuiltHash: null }).where(eq(bookings.id, id));
+}
+
+export async function markSwapCompleted(db: Db, id: string, txHash: string, completedAt: number): Promise<void> {
+  await db
+    .update(bookings)
+    .set({ swapBuiltHash: null, swapTxHash: txHash, swapCompletedAt: completedAt })
+    .where(eq(bookings.id, id));
+}
+
 /**
  * Story 3.7's own write path for "paid through Pactly": moves
  * `balanceState` to `"paid_platform"`, stores the on-chain `txHash`, and

@@ -10,7 +10,6 @@ import { TryAmount } from "../../components/TryAmount";
 import { formatSessionFormat } from "../../lib/sessionFormat";
 import { shortenStellarId } from "../../lib/stellar";
 import { SignInPanel } from "../../components/SignInPanel";
-import { useRateLimit } from "../../hooks/useRateLimit";
 import { getSession, signOut, type Session } from "../../wallet";
 
 const MAX_ADMIN_NOTE = 1000;
@@ -199,6 +198,7 @@ function ApplicationRow({
 export function ApplicationsPage() {
   const [session, setSession] = useState<Session | undefined>(() => getSession());
   const [sessionExpired, setSessionExpired] = useState(false);
+  const [error, setError] = useState<string | undefined>(undefined);
 
   const applicationsQuery = useAdminApplications(session);
 
@@ -254,6 +254,7 @@ export function ApplicationsPage() {
             <p>Your session ended. Sign in again to continue.</p>
           </div>
         )}
+        {error && <p className="form-error" role="alert">{error}</p>}
         <SignInPanel onSignedIn={handleSignedIn} onRateLimited={(waitMs) => setError(`Too many failed sign-in attempts. Please wait ${Math.ceil(waitMs / 1000)} second${Math.ceil(waitMs / 1000) !== 1 ? "s" : ""} before trying again.`)} />
       </div>
     );

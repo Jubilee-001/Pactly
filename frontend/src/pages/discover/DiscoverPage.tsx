@@ -21,6 +21,10 @@ import {
 
 /** AC5: six skeleton cards match the real card layout on first load. */
 const SKELETON_COUNT = 6;
+const NON_NEGATIVE_INTEGER_STRING = /^(0|[1-9]\d*)$/;
+const MIN_DEPOSIT_RATE_BPS_FILTER = 0;
+const MAX_DEPOSIT_RATE_BPS_FILTER = 10000;
+const AVAILABILITY_VALUES = new Set<DiscoverAvailability>(["24h", "week"]);
 
 /**
  * `/discover` -- the Discover page, in the "Editorial Warmth" format
@@ -77,6 +81,7 @@ export function DiscoverPage() {
   const whenRaw = searchParams.get("when");
   const availability = whenRaw && AVAILABILITY_VALUES.has(whenRaw as DiscoverAvailability) ? (whenRaw as DiscoverAvailability) : undefined;
   const sort = searchParams.get("sort") ?? undefined;
+  const neighborhood = searchParams.get("neighborhood") ?? "";
 
   function updateParams(mutate: (params: URLSearchParams) => void): void {
     const next = new URLSearchParams(searchParams);
@@ -160,6 +165,21 @@ export function DiscoverPage() {
     });
   }
 
+  function setNeighborhood(value: string | undefined): void {
+    updateParams((params) => {
+      const trimmed = value?.trim();
+      if (trimmed) {
+        params.set("neighborhood", trimmed);
+      } else {
+        params.delete("neighborhood");
+      }
+    });
+  }
+
+  function clearAllFilters(): void {
+    setSearchParams(new URLSearchParams());
+  }
+
   function clearFilter(key: string): void {
     updateParams((params) => {
       if (key === "format") params.delete("format");
@@ -208,7 +228,7 @@ export function DiscoverPage() {
   // backend already returned (soonest first), so the URL stays the only
   // source of truth for both.
   const visibleProviders = useMemo(
-    () => applyDiscoverView(providers, neighborhood, sort),
+    () => applyDiscoverView(providers, neighborhood, (sort as DiscoverSort | undefined) ?? DEFAULT_DISCOVER_SORT),
     [providers, neighborhood, sort],
   );
   const [featured, ...rest] = visibleProviders;
@@ -251,6 +271,8 @@ export function DiscoverPage() {
     onMaxDepositBpsChange: setMaxDepositBps,
     availability,
     onAvailabilityChange: setAvailability,
+    neighborhood,
+    onNeighborhoodChange: setNeighborhood,
     sort,
     onSortChange: setSort,
   };
