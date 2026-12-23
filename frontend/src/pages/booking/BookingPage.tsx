@@ -121,6 +121,23 @@ const SESSION_FORMAT_LABEL: Record<string, string> = {
   in_person: "In person",
 };
 
+/** Issue #133: the booking status shown in the browser title. */
+const PHASE_TITLE: Record<DisplayPhase, string> = {
+  idle: "Hold the slot",
+  "building-deploy": "Building deploy",
+  "confirming-escrow": "Awaiting confirmation",
+  "awaiting-deploy-signature": "Create your escrow",
+  "submitting-deploy": "Deploying",
+  "deploy-failed": "Deploy failed",
+  deployed: "Deployed",
+  "building-fund": "Building fund",
+  "awaiting-fund-signature": "Lock your deposit",
+  "submitting-fund": "Funding",
+  reconciling: "Reconciling",
+  "reconciling-slow": "Reconciling",
+  locked: "Locked",
+};
+
 const RECONCILE_SLOW_AFTER_MS = 3 * 60 * 1000;
 const RECONCILE_STALE_AFTER_SECONDS = 5 * 60;
 
@@ -175,9 +192,7 @@ export function BookingPage() {
   // 2026-09 pivot: the anchor bank transfer is the only way to pay the
   // deposit -- there is no payment-method choice any more, so the local
   // transfer state below is always the live path once a hold exists.
-  const [intakeLoading, setIntakeLoading] = useState(false);
   const [localDeposit, setLocalDeposit] = useState<LocalDepositView | undefined>();
-  const [clientEmail, setClientEmail] = useState("");
   const [localBusy, setLocalBusy] = useState(false);
   const [localNotice, setLocalNotice] = useState<string | undefined>();
   const [chainRefreshBusy, setChainRefreshBusy] = useState(false);
@@ -199,6 +214,10 @@ export function BookingPage() {
   // before the client taps anything, so the step offered is the one that is
   // actually outstanding.
   const [bookingFacts, setBookingFacts] = useState<BookingView | undefined>();
+
+  /** Optional contact email stored on the booking so the shop can open a
+   * mailto draft after release — Pactly never sends mail itself. */
+  const [clientEmail, setClientEmail] = useState("");
 
   const [disputeNote, setDisputeNote] = useState("");
   const disputeNoteLength = disputeNote.length;
@@ -237,6 +256,14 @@ export function BookingPage() {
   useEffect(() => {
     if (quoteError) quoteErrorRef.current?.focus();
   }, [quoteError]);
+
+  const titleShopName = hold?.provider.displayName ?? profile?.displayName ?? "Pactly";
+  useEffect(() => {
+    document.title = hold ? `${titleShopName} - ${PHASE_TITLE[phase]}` : "Pactly";
+    return () => {
+      document.title = "Pactly";
+    };
+  }, [hold, phase, titleShopName]);
 
   const isLocked = phase === "locked";
   // Polled from the moment a hold exists, not only once the lock flow is
@@ -1378,20 +1405,6 @@ export function BookingPage() {
               <span>Free cancellation until</span>
               <strong>{freeCancellationEnded ? "already passed" : formatDeadline(cancelDeadline)}</strong>
             </div>
-            {hold && !isLocked && (
-              <div className="booking-summary__row">
-                <span>Dispute note</span>
-                <textarea
-                  className="textarea"
-                  placeholder="Add a note about this dispute (max 500 chars, spaces trimmed)"
-                  value={disputeNote}
-                  onChange={(e) => setDisputeNote(e.target.value)}
-                  maxLength={500}
-                  disabled={lockInFlight}
-                />
-                <span className="char-counter">{disputeNoteLength}/500</span>
-              </div>
-            )}
           </div>
 
           {hold && (

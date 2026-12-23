@@ -62,7 +62,7 @@ describe("Saved shops", () => {
 
       const saveRes = await save(app, providerId, clientToken);
       assert.equal(saveRes.status, 201);
-      const saveData = (await saveRes.json()) as { savedShopId: string };
+      const saveData = await saveRes.json() as any;
       assert.equal(typeof saveData.savedShopId, "string");
 
       const checkRes = await app.request(`/providers/${providerId}/saved`, {
@@ -70,18 +70,18 @@ describe("Saved shops", () => {
         headers: { Authorization: `Bearer ${clientToken}` },
       });
       assert.equal(checkRes.status, 200);
-      assert.equal(((await checkRes.json()) as { isSaved: boolean }).isSaved, true);
+      assert.equal(((await checkRes.json()) as any).isSaved, true);
 
       const listRes = await app.request("/me/saved-shops", {
         method: "GET",
         headers: { Authorization: `Bearer ${clientToken}` },
       });
       assert.equal(listRes.status, 200);
-      const listData = (await listRes.json()) as { shops: Array<{ provider: { id: string; displayName: string; title: string; isApproved: boolean; bookingsPaused?: boolean }; savedAt: number }> };
+      const listData = await listRes.json() as any;
       assert.ok(Array.isArray(listData.shops));
       assert.equal(listData.shops.length, 1);
-      assert.equal(listData.shops[0]!.provider.id, providerId);
-      assert.equal(listData.shops[0]!.provider.displayName, "Test Shop");
+      assert.equal(listData.shops[0].provider.id, providerId);
+      assert.equal(listData.shops[0].provider.displayName, "Test Shop");
     } finally {
       closeDatabase(result);
     }
@@ -101,7 +101,7 @@ describe("Saved shops", () => {
         method: "GET",
         headers: { Authorization: `Bearer ${clientToken}` },
       });
-      assert.equal(((await listRes.json()) as { shops: unknown[] }).shops.length, 1);
+      assert.equal(((await listRes.json()) as any).shops.length, 1);
     } finally {
       closeDatabase(result);
     }
@@ -120,19 +120,19 @@ describe("Saved shops", () => {
         headers: { Authorization: `Bearer ${clientToken}` },
       });
       assert.equal(unsaveRes.status, 200);
-      assert.equal(((await unsaveRes.json()) as { unsaved: boolean }).unsaved, true);
+      assert.equal(((await unsaveRes.json()) as any).unsaved, true);
 
       const checkRes = await app.request(`/providers/${providerId}/saved`, {
         method: "GET",
         headers: { Authorization: `Bearer ${clientToken}` },
       });
-      assert.equal(((await checkRes.json()) as { isSaved: boolean }).isSaved, false);
+      assert.equal(((await checkRes.json()) as any).isSaved, false);
 
       const listRes = await app.request("/me/saved-shops", {
         method: "GET",
         headers: { Authorization: `Bearer ${clientToken}` },
       });
-      assert.equal(((await listRes.json()) as { shops: unknown[] }).shops.length, 0);
+      assert.equal(((await listRes.json()) as any).shops.length, 0);
     } finally {
       closeDatabase(result);
     }
@@ -147,7 +147,7 @@ describe("Saved shops", () => {
 
       const res = await save(app, providerId, clientToken);
       assert.equal(res.status, 409);
-      assert.equal(((await res.json()) as { code: string }).code, "SHOP_NOT_APPROVED");
+      assert.equal(((await res.json()) as any).code, "SHOP_NOT_APPROVED");
     } finally {
       closeDatabase(result);
     }
@@ -161,7 +161,7 @@ describe("Saved shops", () => {
 
       const res = await save(app, "nonexistent-shop-id", clientToken);
       assert.equal(res.status, 404);
-      assert.equal(((await res.json()) as { code: string }).code, "SHOP_NOT_FOUND");
+      assert.equal(((await res.json()) as any).code, "SHOP_NOT_FOUND");
     } finally {
       closeDatabase(result);
     }
@@ -179,7 +179,7 @@ describe("Saved shops", () => {
         headers: { Authorization: `Bearer ${await issuePactlyJwt(OTHER_WALLET)}` },
       });
       assert.equal(listRes.status, 200);
-      assert.equal(((await listRes.json()) as { shops: unknown[] }).shops.length, 0);
+      assert.equal(((await listRes.json()) as any).shops.length, 0);
     } finally {
       closeDatabase(result);
     }
@@ -201,9 +201,9 @@ describe("Saved shops", () => {
         headers: { Authorization: `Bearer ${clientToken}` },
       });
       assert.equal(listRes.status, 200);
-      const listData = (await listRes.json()) as { shops: Array<{ provider: { id: string; displayName: string; title: string; isApproved: boolean; bookingsPaused?: boolean }; savedAt: number }> };
+      const listData = await listRes.json() as any;
       assert.equal(listData.shops.length, 1);
-      assert.equal(listData.shops[0]!.provider.isApproved, false);
+      assert.equal(listData.shops[0].provider.isApproved, false);
     } finally {
       closeDatabase(result);
     }
@@ -237,10 +237,10 @@ describe("Saved shops", () => {
         method: "GET",
         headers: { Authorization: `Bearer ${clientToken}` },
       });
-      const listData = (await listRes.json()) as { shops: Array<{ provider: { id: string; displayName: string; title: string; isApproved: boolean; bookingsPaused?: boolean }; savedAt: number }> };
+      const listData = await listRes.json() as any;
       assert.equal(listData.shops.length, 2);
-      assert.equal(listData.shops[0]!.provider.displayName, "Shop Two");
-      assert.equal(listData.shops[1]!.provider.displayName, "Shop One");
+      assert.equal(listData.shops[0].provider.displayName, "Shop Two");
+      assert.equal(listData.shops[1].provider.displayName, "Shop One");
     } finally {
       closeDatabase(result);
     }
@@ -257,7 +257,7 @@ describe("Saved shops", () => {
         headers: { "Content-Type": "application/json" },
       });
       assert.equal(res.status, 401);
-      assert.equal(((await res.json()) as { code: string }).code, "unauthorized");
+      assert.equal(((await res.json()) as any).code, "unauthorized");
     } finally {
       closeDatabase(result);
     }
@@ -269,7 +269,7 @@ describe("Saved shops", () => {
       const app = createApp(result.db);
       const res = await app.request("/me/saved-shops", { method: "GET" });
       assert.equal(res.status, 401);
-      assert.equal(((await res.json()) as { code: string }).code, "unauthorized");
+      assert.equal(((await res.json()) as any).code, "unauthorized");
     } finally {
       closeDatabase(result);
     }

@@ -253,8 +253,10 @@ export function useUpdateProviderBreaks(session: Session | undefined) {
 export function useUpdateProviderAvailability(session: Session | undefined) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: number[] | { slots: number[]; weekday?: number }) =>
-      apiPut<ProviderProfile>("/me/provider/availability", Array.isArray(input) ? { slots: input } : input, session?.token),
+    // `weekday` limits the save to that one day of the week; without it every
+    // future slot is replaced.
+    mutationFn: (input: { slots: number[]; weekday?: number }) =>
+      apiPut<ProviderProfile>("/me/provider/availability", input, session?.token),
     onSuccess: (profile) => {
       queryClient.setQueryData(OWN_PROVIDER_KEY(session?.walletAddress), profile);
     },
@@ -288,6 +290,20 @@ export function useReopenDate(session: Session | undefined) {
     onSuccess: (result) => {
       queryClient.setQueryData(CLOSED_DATES_KEY(session?.walletAddress), result);
       queryClient.invalidateQueries({ queryKey: ["providers"] });
+    },
+  });
+}
+
+/** An approved shop's text edits. The response keeps the original price and
+ * deposit, so the form can show what stayed frozen. */
+export function useUpdateProviderProfile(session: Session | undefined) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: ProviderProfileEditInput) => apiPut<ProviderProfile>("/me/provider/profile", input, session?.token),
+    onSuccess: (profile) => {
+      queryClient.setQueryData(OWN_PROVIDER_KEY(session?.walletAddress), profile);
+      queryClient.invalidateQueries({ queryKey: ["providers"] });
+      void queryClient.invalidateQueries({ queryKey: PROVIDER_INSIGHTS_KEY(session?.walletAddress) });
     },
   });
 }
@@ -1077,20 +1093,5 @@ export function useVerifiedSessionBookings(session: Session | undefined) {
     queryFn: () => apiGet<VerifiedSessionsResponse>("/me/provider/verified-sessions", session?.token),
     enabled: Boolean(session),
     retry: false,
-  });
-}
-
-/** `PUT /me/provider/profile` -- saves only the copy the shop owns, then
- * seeds the own-profile cache with the saved view (which clears the editor's
- * unsaved marker). */
-export function useUpdateProviderProfile(session: Session | undefined) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (input: ProviderProfileEditInput) =>
-      apiPut<ProviderProfile>("/me/provider/profile", input, session?.token),
-    onSuccess: (profile) => {
-      queryClient.setQueryData(OWN_PROVIDER_KEY(session?.walletAddress), profile);
-      void queryClient.invalidateQueries({ queryKey: PROVIDER_INSIGHTS_KEY(session?.walletAddress) });
-    },
   });
 }

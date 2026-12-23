@@ -28,7 +28,6 @@ export function EventsPage() {
     }
   });
   const [sessionExpired, setSessionExpired] = useState(false);
-  const [error, setError] = useState<string | undefined>(undefined);
 
   const eventsQuery = useMyEvents(session);
 
@@ -62,8 +61,7 @@ export function EventsPage() {
             <p>Your session ended. Sign in again to continue.</p>
           </div>
         )}
-        {error && <p className="form-error" role="alert">{error}</p>}
-        <SignInPanel onSignedIn={handleSignedIn} onRateLimited={(waitMs) => setError(`Too many failed sign-in attempts. Please wait ${Math.ceil(waitMs / 1000)} second${Math.ceil(waitMs / 1000) !== 1 ? "s" : ""} before trying again.`)} />
+        <SignInPanel onSignedIn={handleSignedIn} />
       </div>
     );
   }

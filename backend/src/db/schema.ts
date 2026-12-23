@@ -851,6 +851,7 @@ export const passkeyCredentials = sqliteTable("passkey_credentials", {
   failedAttempts: integer("failed_attempts").notNull().default(0),
   /** Epoch ms when the failure counter was last reset. Used to compute wait time. */
   failuresResetAt: integer("failures_reset_at"),
+  walletContract: text("wallet_contract"),
 });
 
 /**
@@ -876,7 +877,7 @@ export const providerBreaks = sqliteTable(
   (table) => [unique().on(table.providerProfileId, table.weekday, table.startMinute)],
 );
 
-export const WEBAUTHN_CHALLENGE_KINDS = ["register", "login", "assert"] as const;
+export const WEBAUTHN_CHALLENGE_KINDS = ["register", "login", "assert", "wallet_login"] as const;
 export type WebauthnChallengeKind = (typeof WEBAUTHN_CHALLENGE_KINDS)[number];
 
 /** A pending passkey ceremony's challenge: issued by the `/options` step,
@@ -892,6 +893,8 @@ export const webauthnChallenges = sqliteTable("webauthn_challenges", {
   userId: text("user_id"),
   displayName: text("display_name"),
   expiresAt: integer("expires_at").notNull(),
+  walletContract: text("wallet_contract"),
+  credentialId: text("credential_id"),
 }, (table) => [
   index("idx_webauthn_challenges_expires_at").on(table.expiresAt),
 ]);
@@ -1106,4 +1109,11 @@ export const jobs = sqliteTable("jobs", {
   /** Failures since the last success; drives the backoff. */
   consecutiveFailures: integer("consecutive_failures").notNull().default(0),
   runCount: integer("run_count").notNull().default(0),
+});
+
+export const walletLoginFailures = sqliteTable("wallet_login_failures", {
+  bucket: text("bucket").primaryKey(),
+  count: integer("count").notNull(),
+  blockedUntil: integer("blocked_until").notNull(),
+  expiresAt: integer("expires_at").notNull(),
 });

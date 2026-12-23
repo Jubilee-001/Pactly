@@ -7,7 +7,7 @@ Pactly's SQLite schema is managed by numbered, transactional migrations under
 ## Adding a migration
 
 1. Create the next numbered file, for example
-   `backend/src/db/migrations/006_your_change.ts`.
+   `backend/src/db/migrations/007_your_change.ts`.
 2. Export a `Migration` object with the next integer `version`, a short
    `name`, and an `up(sqlite)` function. `up` may contain both DDL and data
    changes (for example backfilling a new column).

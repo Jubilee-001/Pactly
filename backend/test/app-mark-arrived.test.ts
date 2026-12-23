@@ -52,7 +52,9 @@ test("POST /bookings/:id/arrived refuses before appointment start", async () => 
     const providerProfileId = await seedProviderProfile(result, { isApproved: true, walletAddress: providerWallet });
 
     const futureSlot = now + 3600; // 1 hour in future
+    // Create the slot
     await addSlot(result, "slot-future", providerProfileId, futureSlot);
+
     const bookingId = await createBookingHold(result.db, {
       providerProfileId,
       clientWalletAddress: "GCLIENTARRIVED",
@@ -88,7 +90,9 @@ test("POST /bookings/:id/arrived accepts at or after appointment start", async (
     const providerProfileId = await seedProviderProfile(result, { isApproved: true, walletAddress: providerWallet });
 
     const pastSlot = now - 300; // 5 minutes ago
+    // Create the slot
     await addSlot(result, "slot-past", providerProfileId, pastSlot);
+
     const bookingId = await createBookingHold(result.db, {
       providerProfileId,
       clientWalletAddress: "GCLIENTARRIVED2",
@@ -130,6 +134,7 @@ test("POST /bookings/:id/arrived keeps first timestamp on second call", async ()
 
     const pastSlot = now - 300;
     await addSlot(result, "slot-past2", providerProfileId, pastSlot);
+
     const bookingId = await createBookingHold(result.db, {
       providerProfileId,
       clientWalletAddress: "GCLIENTARRIVED3",
@@ -141,7 +146,6 @@ test("POST /bookings/:id/arrived keeps first timestamp on second call", async ()
     });
 
     await lockBooking(result, bookingId);
-
     const app = createApp(result.db);
     const headers = await authHeaders(providerWallet);
 
@@ -178,6 +182,7 @@ test("POST /bookings/:id/arrived refuses for client", async () => {
 
     const pastSlot = now - 300;
     await addSlot(result, "slot-past3", providerProfileId, pastSlot);
+
     const bookingId = await createBookingHold(result.db, {
       providerProfileId,
       clientWalletAddress: clientWallet,
@@ -189,7 +194,6 @@ test("POST /bookings/:id/arrived refuses for client", async () => {
     });
 
     await lockBooking(result, bookingId);
-
     const app = createApp(result.db);
 
     // Client tries to mark arrived

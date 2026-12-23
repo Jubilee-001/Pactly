@@ -21,10 +21,6 @@ import {
 
 /** AC5: six skeleton cards match the real card layout on first load. */
 const SKELETON_COUNT = 6;
-const NON_NEGATIVE_INTEGER_STRING = /^(0|[1-9]\d*)$/;
-const MIN_DEPOSIT_RATE_BPS_FILTER = 0;
-const MAX_DEPOSIT_RATE_BPS_FILTER = 10000;
-const AVAILABILITY_VALUES = new Set<DiscoverAvailability>(["24h", "week"]);
 
 /**
  * `/discover` -- the Discover page, in the "Editorial Warmth" format
@@ -60,28 +56,12 @@ export function DiscoverPage() {
     return categories.some((category) => category.slug === requestedSlug) ? requestedSlug : undefined;
   }, [requestedSlug, categoriesReady, categories]);
 
-  const qRaw = searchParams.get("q") ?? "";
-  // Issue #155: a query of only spaces is treated as empty, so an all-space
-  // URL never filters, never echoes whitespace, and the field reads empty.
-  const q = qRaw.trim() ? qRaw : "";
-  const formats = searchParams.getAll("format");
-  const minPriceRaw = searchParams.get("minPrice");
-  const minPrice = minPriceRaw !== null && NON_NEGATIVE_INTEGER_STRING.test(minPriceRaw) ? minPriceRaw : undefined;
-  const maxPriceRaw = searchParams.get("maxPrice");
-  const maxPrice = maxPriceRaw !== null && NON_NEGATIVE_INTEGER_STRING.test(maxPriceRaw) ? maxPriceRaw : undefined;
-  const maxDepositBpsRaw = searchParams.get("maxDepositBps");
-  const maxDepositBpsParsed =
-    maxDepositBpsRaw !== null && /^\d+$/.test(maxDepositBpsRaw) ? Number(maxDepositBpsRaw) : undefined;
-  const maxDepositBps =
-    maxDepositBpsParsed !== undefined &&
-    maxDepositBpsParsed >= MIN_DEPOSIT_RATE_BPS_FILTER &&
-    maxDepositBpsParsed <= MAX_DEPOSIT_RATE_BPS_FILTER
-      ? maxDepositBpsParsed
-      : undefined;
-  const whenRaw = searchParams.get("when");
-  const availability = whenRaw && AVAILABILITY_VALUES.has(whenRaw as DiscoverAvailability) ? (whenRaw as DiscoverAvailability) : undefined;
-  const sort = searchParams.get("sort") ?? undefined;
-  const neighborhood = searchParams.get("neighborhood") ?? "";
+  // Every other filter is read by the one shared reader; an unknown or
+  // malformed value is simply absent (issue #156).
+  const { neighborhood, q, formats, minPrice, maxPrice, maxDepositBps, when: availability, sort } = useMemo(
+    () => readDiscoverFilters(searchParams, []),
+    [searchParams],
+  );
 
   function updateParams(mutate: (params: URLSearchParams) => void): void {
     const next = new URLSearchParams(searchParams);
@@ -155,23 +135,22 @@ export function DiscoverPage() {
     });
   }
 
-  function setSort(value: string | undefined): void {
+  function setNeighborhood(value: string): void {
     updateParams((params) => {
-      if (value) {
-        params.set("sort", value);
+      if (value.trim()) {
+        params.set("neighborhood", value.trim());
       } else {
-        params.delete("sort");
+        params.delete("neighborhood");
       }
     });
   }
 
-  function setNeighborhood(value: string | undefined): void {
+  function setSort(value: DiscoverSort): void {
     updateParams((params) => {
-      const trimmed = value?.trim();
-      if (trimmed) {
-        params.set("neighborhood", trimmed);
+      if (value !== DEFAULT_DISCOVER_SORT) {
+        params.set("sort", value);
       } else {
-        params.delete("neighborhood");
+        params.delete("sort");
       }
     });
   }
@@ -216,7 +195,8 @@ export function DiscoverPage() {
       maxPrice,
       maxDepositBps,
       when: availability,
-      sort,
+      // The price orders are applied to the returned cards below.
+      sort: "soonest",
     },
     { enabled: !waitingForCategoryResolution },
   );
@@ -228,7 +208,7 @@ export function DiscoverPage() {
   // backend already returned (soonest first), so the URL stays the only
   // source of truth for both.
   const visibleProviders = useMemo(
-    () => applyDiscoverView(providers, neighborhood, (sort as DiscoverSort | undefined) ?? DEFAULT_DISCOVER_SORT),
+    () => applyDiscoverView(providers, neighborhood, sort),
     [providers, neighborhood, sort],
   );
   const [featured, ...rest] = visibleProviders;

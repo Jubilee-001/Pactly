@@ -32,7 +32,6 @@ import {
 import { config } from "../config.js";
 import { createCustodialAccount, encryptSecret } from "../custodial/keys.js";
 import type { Db } from "../db/client.js";
-import { passkeyCredentials } from "../db/schema.js";
 import {
   consumeWebauthnChallenge,
   getPasskeyCredentialById,
@@ -41,9 +40,9 @@ import {
   insertWebauthnChallenge,
   updatePasskeyCounter,
 } from "../db/users.js";
+import { passkeyCredentials } from "../db/schema.js";
 import { issuePactlyJwt } from "./challenge.js";
 import { PasskeyChallengeExpiredError, PasskeyInvalidError, PasskeyUnknownError } from "./errors.js";
-import { db } from "../db/client.js";
 
 const RP_NAME = "Pactly";
 /** How long a ceremony's challenge stays valid between `/options` and
@@ -63,10 +62,10 @@ const WAIT_MULTIPLIER_SECONDS = 30;
  * the limit the user is and the WAIT_MULTIPLIER_SECONDS constant. */
 function checkPasskeyFailureLimit(
   failedAttempts: number,
-  failuresResetAt: number | null | undefined,
-): { overLimit: boolean; waitMs: number } {
+  failuresResetAt: number | null,
+): { overLimit: false; waitMs: null } | { overLimit: true; waitMs: number } {
   if (failedAttempts <= MAX_FAILED_ATTEMPTS) {
-    return { overLimit: false, waitMs: 0 };
+    return { overLimit: false, waitMs: null };
   }
   // Compute wait time: multiplier * (current failures - limit + 1)
   const excess = failedAttempts - MAX_FAILED_ATTEMPTS + 1;
@@ -245,7 +244,7 @@ export async function finishPasskeyLogin(
     throw new PasskeyInvalidError();
   }
   const credential = await getPasskeyCredentialById(db, credentialId);
-  if (!credential) {
+  if (!credential || credential.walletContract) {
     throw new PasskeyUnknownError();
   }
 
@@ -328,7 +327,7 @@ export async function finishPasskeyLoginWithLimit(
     credential.failuresResetAt,
   );
   if (failureCheck.overLimit) {
-    return { overLimit: true, waitMs: failureCheck.waitMs };
+    return { overLimit: true, waitMs: failureCheck.waitMs ?? 0 };
   }
 
   let verification;
@@ -346,7 +345,7 @@ export async function finishPasskeyLoginWithLimit(
         Number(new Date()),
       );
       if (newFailureCheck.overLimit) {
-        return { overLimit: true, waitMs: newFailureCheck.waitMs };
+        return { overLimit: true, waitMs: newFailureCheck.waitMs ?? 0 };
       }
     }
     throw error;

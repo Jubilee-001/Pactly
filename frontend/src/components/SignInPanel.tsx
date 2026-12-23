@@ -41,15 +41,14 @@ export function SignInPanel({
     try {
       const result = await signIn();
       // signIn() may return either a Session or { overLimit: true; waitMs }
-      const maybeLimit = result as unknown as { overLimit?: boolean; waitMs?: number };
-      if (maybeLimit.overLimit) {
-        const waitMs = maybeLimit.waitMs ?? 0;
+      if ("overLimit" in result) {
+        const { waitMs } = result as unknown as { waitMs: number };
         if (onRateLimited) {
           onRateLimited(waitMs);
         }
         setError(`Too many failed sign-in attempts. Please wait ${Math.ceil(waitMs / 1000)} second${Math.ceil(waitMs / 1000) !== 1 ? "s" : ""} before trying again.`);
       } else if (onSignedIn) {
-        onSignedIn(result as Session);
+        onSignedIn(result);
       }
     } catch (caught) {
       console.error("[sign-in]", caught);

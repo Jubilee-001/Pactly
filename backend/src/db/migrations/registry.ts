@@ -4,6 +4,7 @@ import { passkeyRateLimitMigration } from "./002-passkey-rate-limit.js";
 import { migration003CacheEntries } from "./003-cache-entries.js";
 import { migration004BookingSwapQuote } from "./004-booking-swap-quote.js";
 import { migration005Sep12KycStatus } from "./005-sep12-kyc-status.js";
+import { migration006WalletLoginAndPasskeyColumns } from "./006-wallet-login-and-passkey-columns.js";
 import { BASELINE_INDEXES } from "./001-baseline-schema.js";
 
 /** Every migration, in ascending version order. Add new migrations here. */
@@ -13,6 +14,7 @@ export const MIGRATIONS: readonly Migration[] = [
   migration003CacheEntries,
   migration004BookingSwapQuote,
   migration005Sep12KycStatus,
+  migration006WalletLoginAndPasskeyColumns,
 ];
 
 export const LATEST_SCHEMA_VERSION: number = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

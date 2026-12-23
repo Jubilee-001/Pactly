@@ -122,7 +122,6 @@ export function BookingCard({
   id,
   slotStartsAt,
   disputeDeadline,
-  serverTime,
   deposit,
   balance,
   escrowState,
@@ -130,6 +129,7 @@ export function BookingCard({
   pendingAction,
   balanceState,
   cancelDeadline,
+  serverTime,
   arrivedAt,
   holdReleasedReason,
   contractId,
@@ -266,9 +266,9 @@ export function BookingCard({
         balanceState={balanceState}
         slotStartsAt={slotStartsAt}
         disputeDeadline={disputeDeadline}
+        arrivedAt={arrivedAt ?? null}
         cancelDeadline={cancelDeadline}
         serverTime={serverTime}
-        arrivedAt={arrivedAt ?? null}
         session={session}
         receivingAddress={receivingAddress}
         onActionSubmitted={onActionSubmitted}

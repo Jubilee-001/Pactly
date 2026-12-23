@@ -186,16 +186,16 @@ export async function listApprovedProviderProfilesForDiscover(
       minimumNoticeMinutes: providerProfiles.minimumNoticeMinutes,
       maxBookingDaysAhead: providerProfiles.maxBookingDaysAhead,
       bufferMinutes: providerProfiles.bufferMinutes,
-      reminderTiming: providerProfiles.reminderTiming,
-      intakeQuestions: providerProfiles.intakeQuestions,
       isApproved: providerProfiles.isApproved,
       suspendedAt: providerProfiles.suspendedAt,
       suspensionReason: providerProfiles.suspensionReason,
       bookingsPaused: providerProfiles.bookingsPaused,
+      timezone: providerProfiles.timezone,
+      reminderTiming: providerProfiles.reminderTiming,
+      intakeQuestions: providerProfiles.intakeQuestions,
+      intakeAnswers: providerProfiles.intakeAnswers,
       noticeText: providerProfiles.noticeText,
       noticeEndDate: providerProfiles.noticeEndDate,
-      intakeAnswers: providerProfiles.intakeAnswers,
-      timezone: providerProfiles.timezone,
       verifiedSessionCount: providerProfiles.verifiedSessionCount,
       providerCancellationCount: providerProfiles.providerCancellationCount,
       createdAt: providerProfiles.createdAt,
@@ -324,8 +324,9 @@ export interface ProviderProfileTextValues {
   languages: string;
   sessionLengthMinutes: number;
   location: string;
-  noticeText: string;
-  noticeEndDate: number;
+  /** Left as stored when omitted. */
+  noticeText?: string;
+  noticeEndDate?: number;
 }
 
 export async function updateProviderProfileText(db: Db, id: string, values: ProviderProfileTextValues): Promise<void> {
