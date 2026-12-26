@@ -20,6 +20,7 @@ import {
 import { purgeRotatedRenewals, revokeIdlePactlySessions } from "../auth/sessions.js";
 import { purgeExpiredIdempotencyResponses } from "../http/idempotency.js";
 import { expireHolds } from "../services/booking.js";
+import { reconcilePendingPaymentsOnce, type PaymentReconcilerDeps } from "../services/paymentReconciler.js";
 
 /** Thrown by {@link JobContext.assertLease} once the job's lease is gone:
  * another instance may already be running it, so nothing more may be
@@ -31,7 +32,19 @@ export class LeaseLostError extends Error {
   }
 }
 
+/** Thrown by {@link JobContext.assertNotStopping} when the process is
+ * shutting down. Not a failure: the run ends early and is due again. */
+export class RunnerStoppingError extends Error {
+  constructor(jobName: string) {
+    super(`job "${jobName}" stopped early: the runner is shutting down`);
+    this.name = "RunnerStoppingError";
+  }
+}
+
 export interface JobContext {
+  /** Throws {@link RunnerStoppingError} once the runner is stopping. Call
+   * it between batches, never between a write and its bookkeeping. */
+  assertNotStopping(): void;
   /** Throws {@link LeaseLostError} if the lease was lost (taken over after
    * expiry, or this run timed out). Call it right before writing. */
   assertLease(): void;
@@ -58,13 +71,17 @@ export interface JobDefinition {
 
 /** The names of every job {@link buildJobRegistry} declares -- what the
  * admin listing reports as registered. */
-export const JOB_NAMES = ["reconciler", "hold-expiry", "anchor-poll", "ttl-keeper"] as const;
+export const JOB_NAMES = ["reconciler", "hold-expiry", "anchor-poll", "ttl-keeper", "event-worker", "native-reconciler", "payment-reconciler"] as const;
 export type JobName = (typeof JOB_NAMES)[number];
 
 export const RECONCILER_INTERVAL_MS = 15_000;
 export const HOLD_EXPIRY_INTERVAL_MS = 30_000;
 export const ANCHOR_POLL_INTERVAL_MS = 15_000;
 export const TTL_KEEPER_INTERVAL_MS = 60_000;
+/** Event worker cadence. The native reconciler runs slower than this. */
+export const EVENT_WORKER_INTERVAL_MS = 15_000;
+export const NATIVE_RECONCILER_INTERVAL_MS = 60_000;
+export const PAYMENT_RECONCILER_INTERVAL_MS = 15_000;
 
 export interface JobRegistryDeps {
   db: Db;
@@ -86,6 +103,15 @@ export interface JobRegistryDeps {
   bookingId?: string;
   /** Skip the Trustless Work reconcile (breaker open, or min interval). */
   skipReconcile?: boolean;
+  eventWorkerIntervalMs?: number;
+  nativeReconcilerIntervalMs?: number;
+  /** The native escrow contract; empty leaves both chain jobs idle. */
+  nativeContractId?: string;
+  runEventWorker?: () => Promise<void>;
+  runNativeReconciler?: () => Promise<void>;
+  paymentReconcilerIntervalMs?: number;
+  paymentReconcilerDeps?: Pick<PaymentReconcilerDeps, "getTransaction" | "resolveUsdcAsset">;
+  runPaymentReconciler?: () => Promise<void>;
 }
 
 function definition(name: JobName, intervalMs: number, timeoutMs: number, run: JobDefinition["run"]): JobDefinition {
@@ -132,6 +158,7 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
       // writes anything, so checking the lease after each read stops a
       // run that lost its lease before its first write.
       listEscrows: async (params) => {
+        context.assertNotStopping();
         const page = await deps.listEscrows(params);
         context.assertLease();
         return page;
@@ -150,6 +177,7 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
   });
 
   const holdExpiry = definition("hold-expiry", deps.holdExpiryIntervalMs ?? HOLD_EXPIRY_INTERVAL_MS, 30_000, (context) => {
+    context.assertNotStopping();
     context.assertLease();
     expireHolds(db, Math.floor(Date.now() / 1000), log);
     revokeIdlePactlySessions(db);
@@ -181,5 +209,56 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
     await deps.runTtlKeeper();
   });
 
-  return [reconciler, holdExpiry, anchorPoll, ttlKeeper];
+
+  const eventWorker = definition("event-worker", deps.eventWorkerIntervalMs ?? EVENT_WORKER_INTERVAL_MS, 60_000, async (context) => {
+    if (!deps.nativeContractId || !deps.runEventWorker) return;
+    context.assertLease();
+    await deps.runEventWorker();
+  });
+
+  let warnedNativeSkipped = false;
+  const nativeReconciler = definition(
+    "native-reconciler",
+    deps.nativeReconcilerIntervalMs ?? NATIVE_RECONCILER_INTERVAL_MS,
+    2 * 60_000,
+    async (context) => {
+      if (!deps.nativeContractId || !deps.runNativeReconciler) {
+        if (!warnedNativeSkipped) {
+          log("[runner] native reconciler tick skipped: ESCROW_PROVIDER is not native or ESCROW_CONTRACT_ID is empty");
+          warnedNativeSkipped = true;
+        }
+        return;
+      }
+      warnedNativeSkipped = false;
+      context.assertLease();
+      await deps.runNativeReconciler();
+    },
+  );
+
+  const paymentReconciler = definition(
+    "payment-reconciler",
+    deps.paymentReconcilerIntervalMs ?? PAYMENT_RECONCILER_INTERVAL_MS,
+    60_000,
+    async (context) => {
+      context.assertLease();
+      if (deps.runPaymentReconciler) {
+        await deps.runPaymentReconciler();
+        return;
+      }
+      const summary = await reconcilePendingPaymentsOnce(db, {
+        ...(deps.paymentReconcilerDeps ?? {}),
+        now: Math.floor((deps.now?.() ?? Date.now()) / 1000),
+        log,
+      });
+      if (summary.bookingsChecked + summary.cashOutsChecked > 0) {
+        log(
+          `[runner] payment-reconciler tick: bookings=${summary.bookingsChecked} cashOuts=${summary.cashOutsChecked} ` +
+            `confirmed=${summary.confirmed} failed=${summary.failed} released=${summary.released} pending=${summary.pending} ` +
+            `mismatched=${summary.mismatched} alreadySettled=${summary.alreadySettled}`,
+        );
+      }
+    },
+  );
+
+  return [reconciler, holdExpiry, anchorPoll, ttlKeeper, eventWorker, nativeReconciler, paymentReconciler];
 }
